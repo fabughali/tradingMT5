@@ -1827,6 +1827,20 @@ not a Windows limitation.
 
 ## 20. Development history and changelog
 
+- **2026-11-28 (v1.6.84+132)** — **Empty indicator data now triggers the TradingView watchdog;
+  popup closing made general**. Per the user ("read the log and check if there are errors since i
+  deposit the money ... check everything before build" / "make everything general and applied on
+  all"). The log since the 12:57Z restart: 13:26-15:59Z every pair read EMPTY worm_10_26 data
+  (3,185 "not calculated yet", 0 good reads at 14-15Z) while the chart itself loaded fine, so the
+  chart-load watchdog never reacted; it recovered by itself ~16:00Z. Same time, our tab showed
+  TradingView's "Your script exceeded your plan's time limit" dialog (it came back minutes after
+  being closed by hand at 17:2xZ). Now: empty/unstable indicator data on 3 pairs in a row (1H, 1D
+  or 1W) closes popups and reloads our tab (owner check + lock); after 2 such reloads still empty,
+  TradingView is restarted; any good read resets it. Popup rule 1 now closes ANY dialog with an X
+  (aria-label close / close- class), not only the offers seen so far. No trade errors found: 3
+  opens (GALA/AVAX/TRX) via the usual Invalid-fill -> pending fallback, no rejections or stop-outs
+  since the deposit (the 2026-11-20 17:18Z stop-out of ALGO/AVAX/ICP was before it).
+
 - **2026-11-28 (v1.6.83+131)** — **Hybrid Decision votes across 1H / 1D / 1W; TradingView
   offer popups are closed**. Per the user: "apply 20% decision on 1h reading and 30% on 1D
   reading and 50% on 1w reading ... app will take final decision from 1H ... if the value

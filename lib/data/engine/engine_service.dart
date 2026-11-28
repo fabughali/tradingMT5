@@ -3321,6 +3321,7 @@ class EngineService {
           'possibly-stale data from another symbol.',
           level: 'ERROR',
         );
+        await _noteIndicatorData(false, cdp, tvSymbol);
         return;
       }
     }
@@ -3339,8 +3340,10 @@ class EngineService {
     }
     if (events.isEmpty) {
       logger.log('$tvSymbol ($category): no worm10 event yet, skipping cycle.');
+      await _noteIndicatorData(false, cdp, tvSymbol);
       return;
     }
+    await _noteIndicatorData(true, cdp, tvSymbol);
     final latest = events.last;
 
     // RETROACTIVE AUDIT - full forward replay from Start, same shape and
@@ -3796,6 +3799,47 @@ class EngineService {
     }
   }
 
+  /// Indicator data empty or unstable on this many pairs in a row = the
+  /// script stopped calculating (2026-11-28: 13:26-15:59Z every pair read
+  /// empty for ~2.5 h - TradingView's "Your script exceeded your plan's time
+  /// limit" popup - and the chart-load watchdog never reacted, the chart
+  /// itself loaded fine). Then: close popups, reload our tab (owner check +
+  /// lock, [_noteChartView]); after [_reloadsBeforeRestart] such reloads with
+  /// still no data, restart TradingView. Any good read resets it.
+  int _emptyIndicatorInARow = 0;
+  int _emptyIndicatorReloads = 0;
+
+  Future<void> _noteIndicatorData(bool ok, CdpClient cdp, String where) async {
+    if (ok) {
+      _emptyIndicatorInARow = 0;
+      _emptyIndicatorReloads = 0;
+      return;
+    }
+    _emptyIndicatorInARow++;
+    await _closePopups(cdp, '$where: no indicator data');
+    if (_emptyIndicatorInARow < _chartDataReloadThreshold) return;
+    _emptyIndicatorInARow = 0;
+    if (_emptyIndicatorReloads >= _reloadsBeforeRestart) {
+      _emptyIndicatorReloads = 0;
+      await _restartTradingView(
+        Platform.environment['USERPROFILE'] ?? '.',
+        'indicator data still empty after $_reloadsBeforeRestart own-tab reloads',
+      );
+      return;
+    }
+    _emptyIndicatorReloads++;
+    logger.log(
+      'TRADINGVIEW WATCHDOG: indicator data empty or unstable on $_chartDataReloadThreshold pairs in a row '
+      '- the script is not calculating. Reloading our own tab.',
+      level: 'CRITICAL',
+    );
+    _consecutiveChartDataFailures = _chartDataReloadThreshold - 1;
+    await _noteChartView(
+      const SetChartViewResult(ok: false, error: 'indicator data empty or unstable'),
+      cdp,
+    );
+  }
+
   /// Closes TradingView offer popups on OUR tab (see [closeTvPopups]) and
   /// logs each one found - the "check" the user asked for (2026-11-28).
   Future<void> _closePopups(CdpClient cdp, String where) async {
@@ -3896,6 +3940,7 @@ class EngineService {
         '$tvSymbol ($category): worm10 $label data never stabilized - no vote this cycle.',
         level: 'ERROR',
       );
+      await _noteIndicatorData(false, cdp, '$tvSymbol $label');
       return (failed: true, state: null);
     }
     final until = lastClosedBarTime(period, DateTime.now());

@@ -49,10 +49,14 @@ const _findPopupsExpr = r'''(function(){
     btn.setAttribute('data-tm5-popup-x',String(out.length));
     out.push({kind:kind,text:txt(box),x:r.left+r.width/2,y:r.top+r.height/2});
   }
-  // 1) modal dialogs with a Close (X) button
-  document.querySelectorAll('[class*="dialog-"],[role="dialog"],[data-name="gopro"]').forEach(function(d){
+  // 1) any modal dialog with an X (close) button - general, not only the
+  //    offers seen so far (2026-11-28, per the user: "make everything
+  //    general and applied on all")
+  document.querySelectorAll('[class*="dialog-"],[role="dialog"],[data-dialog-name],[data-name="gopro"]').forEach(function(d){
     if(!vis(d))return;
     var b=d.querySelector('button[aria-label="Close"],button[aria-label="Close dialog"],[data-name="close"]');
+    if(!b)d.querySelectorAll('button,[role="button"]').forEach(function(x){
+      if(!b&&vis(x)&&(/close/i.test(x.getAttribute('aria-label')||'')||/(^|\s)close-/.test(String(x.className))))b=x;});
     if(b)add('dialog',d,b);
   });
   // 2) toasts (ads/notices) in the toast list
