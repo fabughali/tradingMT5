@@ -165,11 +165,10 @@ Git (GitHub) is the cross-machine source of truth.
 - **NEVER test a second GUI instance or click Power on the live machine** — a stray GUI
   launch cost a real-money flip on 2026-10-20.
 - **Ignite (thunder icon), v1.6.28, user's spec:** one-shot margin-level bypass that
-  fills a WAITING pair right away on its CURRENT signal direction (even a bare zigzag)
-  at the FULL card volume (no margin size scaling, v1.6.46),
-  respecting the closed-candle rule; consumed the moment it fills (incl. late stop-order
+  fills a WAITING pair right away at the FULL card volume (no margin size scaling,
+  v1.6.46), respecting the closed-candle rule; from v1.6.83 it still needs the
+  1H/1D/1W vote (>= 50%); consumed the moment it fills (incl. late stop-order
   fills); clicking a yellow icon on a waiting pair cancels it; disabled on running rows.
-  Entry for non-ignited pairs stays strictly OPEN1-only — the user explicitly wants that.
 - **Immediate checks act only on closed candles** (2026-10-20, user's choice, v1.6.27):
   the Power-on / technique-switch reverse-check sweep and the un-pause check skip the
   "survive one extra candle" wait ONLY for a signal whose own candle has closed. Any
@@ -184,9 +183,20 @@ Git (GitHub) is the cross-machine source of truth.
   Supertrend Plus and Signal Flip were removed completely (their check functions,
   TradingView readers/enforcement, details pages, Dashboard column hiding). Rollback
   only via git / backup `D:/tradingMT5/backups/app-v1.6.72+120-2026-11-07_01-27-04`.
-  **The Hybrid Decision (`_checkOneSymbolWorm10`, `worm10_decision.dart`) code itself
-  must never be touched** by such work - its own clears of the old
+  `worm10_decision.dart` (the per-timeframe reading) is unchanged; change the Hybrid
+  decision only on the user's explicit request - its own clears of the old
   `PendingSignalStore`/`SupertrendPendingStore` are why those two stores still exist.
+- **Hybrid 1H/1D/1W vote (v1.6.83, 2026-11-28, user's spec):** the same Hybrid reading on
+  1H (20%), 1D (30%), 1W (50%); 1H gives the direction, the trade is started/stopped only
+  when 1H's side totals >= 50% (= 1H agrees with 1D or 1W). Below 50% nothing opens and a
+  running trade is left alone. No waiting for a new signal: every check (and every
+  restart) acts on the current state - entries are NOT OPEN1-only any more. 1D/1W count
+  closed candles only; a missing 1D/1W reading blocks the pair; bars are cut at the
+  closed-candle limit BEFORE deriving events (`hybrid_vote.dart`, tested).
+- **TradingView offer popups (v1.6.83):** `popups.dart` presses only the X of offer
+  dialogs/toasts/floating cards on OUR tab, at connect, before indicators load, at each
+  pair check and after each switch; logged as `TV POPUP:`. A "script exceeded your
+  plan's time limit" popup means an indicator stopped calculating.
 - **Retroactive audit cache** (`_auditedTickets` in `engine_service.dart`): a ticket only
   gets the full forward-replay audit once per "occurrence." Four independent triggers
   clear the cache (GUI reopen, hourly pre-candle re-arm, internet-recovery, and a

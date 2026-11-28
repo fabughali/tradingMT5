@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'cdp_client.dart';
+import 'popups.dart';
 
 /// Keeps exactly the two custom scripts attached and dialogs dismissed —
 /// ported 1:1 from lib/enforce.js. This automation is the hard-won result of
@@ -539,6 +540,7 @@ Future<EnforceResult> enforceWorm10(
   int port, {
   required String layoutId,
   bool cleanFirst = false,
+  void Function(String message, String level)? log,
 }) async {
   final cdp = await connectToChart(host, port, layoutId: layoutId);
   try {
@@ -549,6 +551,8 @@ Future<EnforceResult> enforceWorm10(
         error: 'TradingView chart API did not become ready in time',
       );
     }
+    // Offer popups can block indicator loading (2026-11-28, per the user).
+    await closeTvPopups(cdp, log: log);
 
     var have = _worm10BothOpen(await _getEnforceState(cdp));
     if (cleanFirst) {

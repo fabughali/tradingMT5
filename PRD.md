@@ -1827,6 +1827,36 @@ not a Windows limitation.
 
 ## 20. Development history and changelog
 
+- **2026-11-28 (v1.6.83+131)** — **Hybrid Decision votes across 1H / 1D / 1W; TradingView
+  offer popups are closed**. Per the user: "apply 20% decision on 1h reading and 30% on 1D
+  reading and 50% on 1w reading ... app will take final decision from 1H ... if the value
+  is less than 50% then app should not start/stop this trade", and "app should not wait for
+  new signal to occur ... user charged the account with money and margin allowing to open
+  new trades ... app should make the decision according to a reverse checkup". Answers to
+  the follow-up questions: act on the vote at every check; 1D/1W closed candles only; a
+  missing 1D/1W reading blocks the pair; Ignite needs the vote too. Auto volume and SLL
+  unchanged.
+  - New pure module `hybrid_vote.dart`: each timeframe's direction = the audit-style replay
+    (latest LL/HH, then later flips). Score = 20 + 30 (1D agrees) + 50 (1W agrees); act at
+    >= 50% in 1H's direction (L/L/S = 50% acts, L/S/S = 20% does nothing - never a short).
+  - Bars are cut at the closed-candle limit BEFORE `deriveWorm10Events` (an OPEN1 run
+    collapses to its last, usually forming, bar - filtering afterwards dropped a whole
+    running swing). A same-side OPEN1 recycles only when it is a new swing, not the same
+    swing moving forward one bar.
+  - `_checkOneSymbolWorm10`: flat + vote -> open; wrong side + vote -> flip; same side ->
+    recycle on a new swing, else Update bookkeeping; below 50% -> nothing (Dashboard
+    reason "Hybrid vote: ..."). The retroactive audit no longer closes on the 1H chain
+    alone. 1D/1W readings cached 1 h per pair (each needs its own chart switch).
+  - Offer popups (user's screenshot: "Get results from more complex scripts", "Multiple
+    charts per tab", "Get AI Copilot at 60% off"): `popups.dart` finds them on our tab
+    and presses only their X (scripted click, then a real click on our tab if still
+    there); runs at connect, before indicators load, at every pair check and after every
+    pair/timeframe switch; each logged `TV POPUP:`. Tested live on our tab 2026-11-28
+    17:2xZ: all three found at the X positions and closed. TradingPionex's tab is never
+    touched.
+  - Tests: `hybrid_vote_test.dart` (truth table, missing readings, replay, closed-candle
+    cut, recycle swing) - 235 pass.
+
 - **2026-11-15 (v1.6.82+130)** — **Stuck chart feed: every failed chart load counts, then
   reload our tab, then restart TradingView**. Per the user, relaying a bug TradingPionex
   found the same day (its own tab's feed stuck ~8 h: `mainSeries().isLoading()` true,

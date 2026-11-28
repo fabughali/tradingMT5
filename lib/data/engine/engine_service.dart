@@ -63,14 +63,15 @@ import '../tvsync/tv_sync.dart';
 import '../tradingview/chart_state.dart';
 import '../tradingview/enforce.dart';
 import '../tradingview/launch.dart';
+import '../tradingview/popups.dart';
 import '../tradingview/signals_reader.dart';
-import 'candle_closed.dart';
 import 'close_fill.dart';
 import 'sl_ratchet_ladder.dart';
 import 'resting_order_check.dart';
 import 'auto_volume.dart';
 import 'user_trigger_check.dart';
 import 'volume_step.dart';
+import 'hybrid_vote.dart';
 import 'worm10_decision.dart';
 
 /// Thrown by [EngineService._ensureCdpUpImpl] when TradingView genuinely
@@ -3033,6 +3034,9 @@ class EngineService {
     // cleaned and reloaded by [enforceWorm10] (close all, add worm_10_26 +
     // spy_9_26), even when the two already look present. Fresh = our page
     // marker ([_markChartPageSet]) is gone, which only a page load clears.
+    // 2026-11-28, per the user: offer popups can block indicator loading -
+    // close them first, before anything is checked.
+    await _closePopups(client, 'TradingView connected');
     final freshChartPage = await _isFreshChartPage(client);
     if (freshChartPage) {
       logger.log('TRADINGVIEW: new chart page loaded - closing all indicators, then loading the two.');
@@ -3053,6 +3057,7 @@ class EngineService {
         port,
         layoutId: config.cdp.layoutId,
         cleanFirst: freshChartPage,
+        log: (m, level) => logger.log('$m [loading indicators]', level: level),
       );
       final ok = enforceResult.finalMsb && enforceResult.finalRsi;
       if (!ok) {
@@ -3206,12 +3211,9 @@ class EngineService {
     // future signal") - no closed-candle wait, no one-extra-candle wait.
     final igniteNow = existing == null && ignitedPairs.isIgnited(tvSymbol);
 
-    final pending = worm10Pending.get(barKey);
-    if (!immediate && !igniteNow && pending != null) {
-      final checkAt = pending.barTime + category.candlePeriod.inSeconds * 2;
-      final nowEpoch = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
-      if (nowEpoch < checkAt) return;
-    }
+    // 2026-11-28 (1H/1D/1W vote): every check decides on the current state,
+    // so the old "wait for the next candle" pending entry is not used.
+    worm10Pending.clear(barKey);
 
     final lastChecked = _lastCheckedAt[barKey];
     if (!immediate && lastChecked != null && DateTime.now().difference(lastChecked) < _retryCooldown) {
@@ -3223,6 +3225,7 @@ class EngineService {
 
     await _ensureCdpUp();
     final cdp = _cdp!;
+    await _closePopups(cdp, tvSymbol);
 
     // worm_10_26 carries its own MSB/ZigZag++ range data (same plot
     // structure as worm_9_26, different scriptIdPart) - see
@@ -3251,6 +3254,7 @@ class EngineService {
     // the general pattern.
     final chartView = await setChartView(cdp, tvSymbol, category.signalResolution);
     await _noteChartView(chartView, cdp);
+    if (chartView.switched) await _closePopups(cdp, '$tvSymbol 1H');
     if (!chartView.ok) {
       logger.log(
         '$tvSymbol ($category): chart view switch failed (${chartView.error}) - '
@@ -3572,69 +3576,15 @@ class EngineService {
               }
             }
           } else {
-            // Genuine mismatch - re-confirm the signal is still really
-            // there before acting (chart data can shift), then close and
-            // recycle into the correct direction. Same discipline as
-            // [_checkOneSymbol]'s own audit.
+            // 2026-11-28, per the user: a trade is started/stopped only when
+            // the 1H/1D/1W vote reaches 50% - the vote below decides, this
+            // audit no longer closes on the 1H chain alone.
             logger.log(
-              '$mt5Symbol ($category): WORM10 RETROACTIVE AUDIT - ticket=$auditTicket is '
-              'running ${runningDirection == TradeDirection.short ? "SELL" : "BUY"} but the '
-              'true event chain says ${trueDirection == TradeDirection.short ? "SELL" : "BUY"} '
-              '($trueStartWire@${trueStart.time}) - closing and recycling.',
-              level: 'WARNING',
+              '$mt5Symbol ($category): worm10 audit - ticket=$auditTicket is running '
+              '${runningDirection == TradeDirection.short ? "SELL" : "BUY"} but the 1H chain says '
+              '${trueDirection == TradeDirection.short ? "SELL" : "BUY"} ($trueStartWire@${trueStart.time}) '
+              '- the 1H/1D/1W vote decides.',
             );
-            final recheck = await readWorm10Signals(
-              cdp,
-              tvSymbol,
-              worm10Script.scriptIdPart,
-              customScripts[1].scriptIdPart,
-              onDebugError: (msg) => logger.log('$tvSymbol ($category) worm10 audit recheck: $msg'),
-            );
-            final recheckEvents = deriveWorm10Events(recheck);
-            final stillThere = recheckEvents.any((e) => e.kind == trueStart.kind && e.time == trueStart.time);
-            if (!stillThere) {
-              logger.log(
-                '$tvSymbol ($category): worm10 audit event no longer present '
-                'on re-read - skipping correction.',
-                level: 'WARNING',
-              );
-            } else {
-              await _closePosition(
-                category,
-                tvSymbol,
-                mt5Symbol,
-                existing,
-                stopReason: 'opposite_signal',
-                detail: 'Retroactive audit: the true worm10 event chain disagreed with the running direction.',
-                worm10CloseKindWire: trueStartWire,
-                worm10CloseAt: trueStart.time,
-              );
-              if (!(await _hasPendingAppOrder(mt5Symbol, category))) {
-                final ignitedAudit = ignitedPairs.isIgnited(tvSymbol);
-                final flipGate = risk.gate('open', mt5Symbol, category, bypassMarginGate: ignitedAudit);
-                if (flipGate.allowed) {
-                  if (await _openPosition(
-                    category,
-                    mapping,
-                    trueDirection,
-                    range.top,
-                    range.bottom,
-                    trueDirection == TradeDirection.long
-                        ? const Signal(tag: SignalTag.buy, time: 0)
-                        : const Signal(tag: SignalTag.sell, time: 0),
-                    worm10OpenKindWire: trueStartWire,
-                    worm10OpenAt: trueStart.time,
-                  )) {
-                    if (ignitedAudit) ignitedPairs.consume(tvSymbol);
-                  }
-                } else {
-                  logger.log(
-                    '$tvSymbol ($category): worm10 audit-driven risk gate blocked reopen: ${flipGate.reason}',
-                  );
-                }
-              }
-              return;
-            }
           }
         }
       }
@@ -3665,254 +3615,302 @@ class EngineService {
       }
     }
 
-    // "Survive one full extra candle" wait gate - same shape as every
-    // other technique's own, against [worm10Pending].
-    final latestWire = worm10EventKindToWire(latest.kind);
-    // See [isCandleClosed] (2026-10-20) - this exact gate is where the live
-    // BTC flip on a 2-minute-old candle went through.
-    final actNow = igniteNow || _immediateMayActOn(immediate, latest.time, category, tvSymbol, 'worm10 $latestWire');
-    if (!actNow && (pending == null || pending.kind != latest.kind || pending.barTime != latest.time)) {
-      worm10Pending.set(barKey, latest.kind, latest.time);
-      logger.log(
-        '$tvSymbol ($category): worm10 $latestWire@${latest.time} triple-confirmed - '
-        'deferring action until the following candle confirms it.',
-      );
+    // 1H/1D/1W VOTE (2026-11-28, per the user) - see hybrid_vote.dart. The
+    // trade is decided on the CURRENT state at every check, never by waiting
+    // for a new signal ("user charged the account ... app should not wait
+    // for new signal"). 1H keeps its own rule: a signal counts once it has
+    // survived one extra candle; on an immediate check (Power-on sweep,
+    // audit re-arm, un-pause) or an ignited flat pair, once its own candle
+    // has closed (the closed-candle rule, 2026-10-20). 1D/1W count only
+    // closed candles.
+    final h1Wait = (immediate || igniteNow) ? category.candlePeriod : category.candlePeriod * 2;
+    // Bars are cut at the closed-candle limit BEFORE deriving events (an OPEN1
+    // run collapses to its last bar, usually the forming one) - see
+    // [truncateWorm10Check].
+    final h1Until = lastClosedBarTime(h1Wait, DateTime.now());
+    var h1Check = check;
+    var h1 = worm10StateOfCheck(h1Check, h1Until);
+    // No LL/HH loaded: pull more history, at most once per hour per pair
+    // (each pull can hold the chart up to ~2 min).
+    final extendTried = _h1ExtendTriedAt[barKey];
+    if (h1 == null && (extendTried == null || DateTime.now().difference(extendTried) >= _htfCacheTtl)) {
+      _h1ExtendTriedAt[barKey] = DateTime.now();
+      if (await requestMoreChartHistory(cdp)) {
+        h1Check = await readWorm10Signals(
+          cdp,
+          tvSymbol,
+          worm10Script.scriptIdPart,
+          customScripts[1].scriptIdPart,
+          onDebugError: (msg) => logger.log('$tvSymbol ($category) worm10 1H extended-history read: $msg'),
+        );
+        h1 = worm10StateOfCheck(h1Check, h1Until);
+      }
+    }
+    if (h1 == null) {
+      _noteVote(tvSymbol, category, const HybridVote(h1: null, d1: null, w1: null), existing, immediate);
       return;
     }
-    if (immediate && !actNow && _extraCandleWaitStillRunning(pending!.barTime, category)) return;
-    if (igniteNow) {
-      logger.log(
-        '$tvSymbol ($category): IGNITED - worm10 $latestWire@${latest.time} '
-        'triple-confirmed, acting on the current signal now (no candle wait).',
-      );
-    } else if (actNow) {
-      logger.log(
-        '$tvSymbol ($category): technique switch reverse check - '
-        'worm10 $latestWire@${latest.time} triple-confirmed, acting immediately.',
-      );
-    }
-
-    final currentDirection = existing == null
+    final d1 = await _higherTimeframeState(cdp, category, tvSymbol, 'D', const Duration(days: 1));
+    if (d1.failed) return; // chart read failed - nothing is decided this cycle
+    final w1 = d1.state == null
         ? null
-        : ((existing['action'] as String?) == 'sell' ? TradeDirection.short : TradeDirection.long);
-    // Ignite = fill on the CURRENT signal - see [worm10DecisionWithIgnite]
-    // (2026-10-20). Still subject to the closed-candle rule above and still
-    // one-shot (consumed on fill).
-    final plainDecision = worm10DecisionFor(currentDirection, latest.kind);
-    final decision = worm10DecisionWithIgnite(
-      currentDirection,
-      latest.kind,
-      ignited: ignitedPairs.isIgnited(tvSymbol),
-    );
-    if (decision.action != plainDecision.action) {
-      logger.log(
-        '$tvSymbol ($category): IGNITED - opening on the current signal $latestWire@${latest.time} '
-        '(${decision.resultDirection == TradeDirection.long ? 'BUY' : 'SELL'}) without waiting '
-        'for a new OPEN1 event.',
-      );
-    }
+        : await _higherTimeframeState(cdp, category, tvSymbol, 'W', const Duration(days: 7));
+    if (w1 != null && w1.failed) return;
+    final vote = HybridVote(h1: h1.direction, d1: d1.state?.direction, w1: w1?.state?.direction);
+    _noteVote(tvSymbol, category, vote, existing, immediate);
+    final act = vote.actDirection;
+    if (act == null) return; // below 50% or a missing reading: no start, no stop
 
-    // A synthetic [Signal] matching [decision.resultDirection]/[latest.time]
-    // - [_openPosition] requires one positionally, but never actually reads
-    // it when [worm10OpenKindWire]/[worm10OpenAt] are both supplied (see
-    // that method's own doc comment) - this is purely to satisfy the type,
-    // not read for anything.
+    final anchor = h1.anchor;
+    final anchorWire = worm10EventKindToWire(anchor.kind);
+    final latest1h = h1.latest;
+    final latest1hWire = worm10EventKindToWire(latest1h.kind);
+    final actName = act == TradeDirection.long ? 'BUY' : 'SELL';
+    final ignited = ignitedPairs.isIgnited(tvSymbol);
+
+    // [_openPosition] needs a [Signal] positionally but never reads it when
+    // [worm10OpenKindWire]/[worm10OpenAt] are given - type only.
     Signal syntheticSignal(TradeDirection dir) => Signal(
       tag: dir == TradeDirection.long ? SignalTag.buy : SignalTag.sell,
-      time: latest.time,
+      time: anchor.time,
     );
 
-    switch (decision.action) {
-      case Worm10Action.none:
-        worm10Pending.clear(barKey);
+    Future<void> openOnVote(String why) async {
+      if (await _reconcileStaleRestingOrderIfAny(category, tvSymbol, mt5Symbol, act, range.top, range.bottom)) {
         return;
-
-      case Worm10Action.update:
-        // Same-direction re-confirmation while already running - log only,
-        // same concept as [_checkOneSymbol]'s own Update tracking. [latest]
-        // is always the single most-recent event in the FULL signal
-        // history, not something newly observed this cycle - re-reading
-        // the exact same bar that originally opened the position (nothing
-        // newer has happened yet) must NOT count as a fresh Update, or
-        // every single cycle would overwrite Update with an identical
-        // copy of Open (confirmed live, ticket 1660457325: update_kind ==
-        // kind, update_time == bar_time). Only a genuinely newer bar than
-        // BOTH the original open AND whatever Update is already recorded
-        // counts.
-        if (existing != null) {
-          final ticket = _parseTicket(existing['position_id']);
-          if (ticket != null) {
-            final current = worm10EntrySignals.peek(ticket);
-            final isGenuinelyNewer = current != null &&
-                latest.time != current.barTime &&
-                latest.time != current.updateTime;
-            if (isGenuinelyNewer) {
-              worm10EntrySignals.recordUpdate(ticket, latest.kind, latest.time);
-              _trace(ticket, 'update', worm10EventKindToWire(latest.kind), latest.time);
-              logger.log('$tvSymbol ($category): worm10 Update - $latestWire@${latest.time}.');
-            }
-          }
-        }
-        worm10Pending.clear(barKey);
+      }
+      final gate = risk.gate('open', mt5Symbol, category, bypassMarginGate: ignited);
+      if (!gate.allowed) {
+        logger.log('$tvSymbol ($category): risk gate blocked open: ${gate.reason}');
         return;
-
-      case Worm10Action.openFresh:
-        if (await _reconcileStaleRestingOrderIfAny(category, tvSymbol, mt5Symbol, decision.resultDirection!, range.top, range.bottom)) {
-          return;
-        }
-        final ignitedFresh = ignitedPairs.isIgnited(tvSymbol);
-        final gate = risk.gate('open', mt5Symbol, category, bypassMarginGate: ignitedFresh);
-        if (!gate.allowed) {
-          logger.log('$tvSymbol ($category): risk gate blocked open: ${gate.reason}');
-          return;
-        }
-        if (ignitedFresh) {
-          logger.log('$tvSymbol ($category): opening on an ignited pair - margin-level gate bypassed.');
-        }
-        if (await _openPosition(
-          category,
-          mapping,
-          decision.resultDirection!,
-          range.top,
-          range.bottom,
-          syntheticSignal(decision.resultDirection!),
-          worm10OpenKindWire: latestWire,
-          worm10OpenAt: latest.time,
-        )) {
-          worm10Pending.clear(barKey);
-          if (ignitedFresh) ignitedPairs.consume(tvSymbol);
-        }
-        return;
-
-      case Worm10Action.recycle:
-      case Worm10Action.flip:
-        // A recycle must be a GENUINELY NEW case-1 occurrence of the same
-        // direction ("if current trade is buy and a NEW buy open case1
-        // appears" - the user's own wording) - [worm10DecisionFor] is a
-        // pure function of (currentDirection, kind) and can't tell a fresh
-        // occurrence from a stale re-read of the exact event that already
-        // opened this very ticket, same reasoning as the Update branch's
-        // own "genuinely newer" guard above. Without this, a slow-filling
-        // pending order that only registers minutes after [latest] became
-        // the pending signal would see that SAME already-acted-upon bar
-        // as "the latest event" on its own very first audit pass, and
-        // recycle again immediately - confirmed live, 2026-10-14: ATOM/BNB
-        // both closed-and-reopened repeatedly onto the identical
-        // BUY_OPEN1 bar, each cycle a real, unnecessary loss. A flip is
-        // NEVER skipped by this guard - a direction change is always
-        // meaningful, never a stale repeat of what's already running.
-        if (decision.action == Worm10Action.recycle && existing != null) {
-          final ticket = _parseTicket(existing['position_id']);
-          final snapshot = ticket == null ? null : worm10EntrySignals.peek(ticket);
-          if (snapshot != null && snapshot.kind == latest.kind && snapshot.barTime == latest.time) {
-            logger.log(
-              '$tvSymbol ($category): worm10 recycle signal $latestWire@${latest.time} is '
-              'the same event that already opened this ticket - not a fresh occurrence, skipping.',
-            );
-            worm10Pending.clear(barKey);
-            return;
-          }
-        }
-        if (existing == null) {
-          // Nothing actually running (e.g. a resting-but-unfilled order) -
-          // recycle/flip only make sense against a real running position;
-          // fall through to the same stale-order reconcile + open path
-          // [Worm10Action.openFresh] uses.
-          if (await _reconcileStaleRestingOrderIfAny(category, tvSymbol, mt5Symbol, decision.resultDirection!, range.top, range.bottom)) {
-            return;
-          }
-          final ignitedRecycle = ignitedPairs.isIgnited(tvSymbol);
-          final gate = risk.gate('open', mt5Symbol, category, bypassMarginGate: ignitedRecycle);
-          if (!gate.allowed) {
-            logger.log('$tvSymbol ($category): risk gate blocked open: ${gate.reason}');
-            return;
-          }
-          if (ignitedRecycle) {
-            logger.log('$tvSymbol ($category): opening on an ignited pair - margin-level gate bypassed.');
-          }
-          if (await _openPosition(
-            category,
-            mapping,
-            decision.resultDirection!,
-            range.top,
-            range.bottom,
-            syntheticSignal(decision.resultDirection!),
-            worm10OpenKindWire: latestWire,
-            worm10OpenAt: latest.time,
-          )) {
-            worm10Pending.clear(barKey);
-            if (ignitedRecycle) ignitedPairs.consume(tvSymbol);
-          }
-          return;
-        }
-        // Recycle = close + reopen in the SAME direction - pointless (just
-        // realizes the loss) if the reopen can't happen. Found live
-        // 2026-10-21: BNB SELL was recycled at 03:08 on a fresh SELL_OPEN1,
-        // closed at -$2.30, and the reopen was then blocked by the position
-        // cap (14/3) - net effect a plain loss with no new trade. Per the
-        // user ("okay"), a recycle now checks the risk gate (counting the
-        // position being replaced as freed) and the spread guard BEFORE
-        // closing; if either would block the reopen, the running trade is
-        // kept. A FLIP is deliberately not gated this way - closing a
-        // wrong-way trade is still right even if the new side can't open.
-        if (decision.action == Worm10Action.recycle) {
-          final preGate = risk.gate(
-            'open',
-            mt5Symbol,
-            category,
-            bypassMarginGate: ignitedPairs.isIgnited(tvSymbol),
-            replacingOne: true,
-          );
-          if (!preGate.allowed) {
-            logger.log(
-              '$tvSymbol ($category): recycle on $latestWire skipped - keeping the running trade, '
-              'its reopen would be blocked: ${preGate.reason}.',
-            );
-            return;
-          }
-          // (The spread pre-check that used to follow here was removed with
-          // the spread guard itself - v1.6.39, see [_openPosition].)
-        }
-        await _closePosition(
-          category,
-          tvSymbol,
-          mt5Symbol,
-          existing,
-          stopReason: decision.action == Worm10Action.recycle ? 'worm10_recycle' : 'opposite_signal',
-          detail: decision.action == Worm10Action.recycle
-              ? 'Closed and recycling fresh - the same entry confluence ($latestWire) fired again while running.'
-              : 'Closed automatically on an opposite worm10 event ($latestWire).',
-          worm10CloseKindWire: latestWire,
-          worm10CloseAt: latest.time,
-        );
-        if (await _hasPendingAppOrder(mt5Symbol, category)) {
-          logger.log(
-            '$tvSymbol ($category): a pending order for this symbol/category '
-            'is already resting in MT5 - not placing a duplicate.',
-          );
-          return;
-        }
-        final ignitedFlip = ignitedPairs.isIgnited(tvSymbol);
-        final flipGate = risk.gate('open', mt5Symbol, category, bypassMarginGate: ignitedFlip);
-        if (!flipGate.allowed) {
-          logger.log('$tvSymbol ($category): risk gate blocked open: ${flipGate.reason}');
-          return;
-        }
-        if (await _openPosition(
-          category,
-          mapping,
-          decision.resultDirection!,
-          range.top,
-          range.bottom,
-          syntheticSignal(decision.resultDirection!),
-          worm10OpenKindWire: latestWire,
-          worm10OpenAt: latest.time,
-        )) {
-          worm10Pending.clear(barKey);
-          if (ignitedFlip) ignitedPairs.consume(tvSymbol);
-        }
-        return;
+      }
+      if (ignited) {
+        logger.log('$tvSymbol ($category): opening on an ignited pair - margin-level gate bypassed.');
+      }
+      logger.log('$tvSymbol ($category): HYBRID VOTE - opening $actName ($why; ${vote.describe()}).');
+      if (await _openPosition(
+        category,
+        mapping,
+        act,
+        range.top,
+        range.bottom,
+        syntheticSignal(act),
+        worm10OpenKindWire: anchorWire,
+        worm10OpenAt: anchor.time,
+      )) {
+        if (ignited) ignitedPairs.consume(tvSymbol);
+      }
     }
+
+    if (existing == null) {
+      await openOnVote('nothing running');
+      return;
+    }
+
+    final currentDirection =
+        (existing['action'] as String?) == 'sell' ? TradeDirection.short : TradeDirection.long;
+
+    if (currentDirection != act) {
+      // FLIP: the vote says the other side at >= 50%. Not pre-gated - closing
+      // a wrong-way trade is right even if the new side can't open.
+      logger.log(
+        '$tvSymbol ($category): HYBRID VOTE - running ${currentDirection == TradeDirection.long ? 'BUY' : 'SELL'} '
+        'but the vote says $actName - closing and opening $actName (${vote.describe()}).',
+        level: 'WARNING',
+      );
+      await _closePosition(
+        category,
+        tvSymbol,
+        mt5Symbol,
+        existing,
+        stopReason: 'opposite_signal',
+        detail: 'Closed automatically: the 1H/1D/1W Hybrid vote says $actName (${vote.describe()}).',
+        worm10CloseKindWire: anchorWire,
+        worm10CloseAt: anchor.time,
+      );
+      if (await _hasPendingAppOrder(mt5Symbol, category)) {
+        logger.log(
+          '$tvSymbol ($category): a pending order for this symbol/category '
+          'is already resting in MT5 - not placing a duplicate.',
+        );
+        return;
+      }
+      await openOnVote('flip');
+      return;
+    }
+
+    // Same side as the vote. A genuinely NEW same-side OPEN1 on 1H still
+    // recycles (1H "stays as is"): newer than the ticket's recorded Open and
+    // Update - never the event that already opened it (2026-10-14 ATOM/BNB).
+    final ticket = _parseTicket(existing['position_id']);
+    final snapshot = ticket == null ? null : worm10EntrySignals.peek(ticket);
+    final latestIsOpen1 =
+        latest1h.kind == Worm10EventKind.buyOpen1 || latest1h.kind == Worm10EventKind.sellOpen1;
+    final sameSide = worm10DecisionFor(act, latest1h.kind).resultDirection == act;
+    if (latestIsOpen1 &&
+        sameSide &&
+        snapshot != null &&
+        latest1h.time != snapshot.updateTime &&
+        isNewOpen1Swing(h1Check, h1Until, snapshot.barTime, latest1h)) {
+      // Recycle = close + reopen - pointless if the reopen can't happen
+      // (2026-10-21 BNB): check the gate first, counting the replaced one.
+      final preGate = risk.gate('open', mt5Symbol, category, bypassMarginGate: ignited, replacingOne: true);
+      if (!preGate.allowed) {
+        logger.log(
+          '$tvSymbol ($category): recycle on $latest1hWire skipped - keeping the running trade, '
+          'its reopen would be blocked: ${preGate.reason}.',
+        );
+        return;
+      }
+      await _closePosition(
+        category,
+        tvSymbol,
+        mt5Symbol,
+        existing,
+        stopReason: 'worm10_recycle',
+        detail: 'Closed and recycling fresh - a new $latest1hWire fired while running (${vote.describe()}).',
+        worm10CloseKindWire: latest1hWire,
+        worm10CloseAt: latest1h.time,
+      );
+      if (await _hasPendingAppOrder(mt5Symbol, category)) {
+        logger.log(
+          '$tvSymbol ($category): a pending order for this symbol/category '
+          'is already resting in MT5 - not placing a duplicate.',
+        );
+        return;
+      }
+      await openOnVote('recycle on $latest1hWire@${latest1h.time}');
+      return;
+    }
+
+    // A newer same-side zigzag: Update bookkeeping only (log, no trade).
+    if (ticket != null &&
+        snapshot != null &&
+        !latestIsOpen1 &&
+        sameSide &&
+        latest1h.time != snapshot.barTime &&
+        latest1h.time != snapshot.updateTime) {
+      worm10EntrySignals.recordUpdate(ticket, latest1h.kind, latest1h.time);
+      _trace(ticket, 'update', latest1hWire, latest1h.time);
+      logger.log('$tvSymbol ($category): worm10 Update - $latest1hWire@${latest1h.time}.');
+    }
+  }
+
+  /// Closes TradingView offer popups on OUR tab (see [closeTvPopups]) and
+  /// logs each one found - the "check" the user asked for (2026-11-28).
+  Future<void> _closePopups(CdpClient cdp, String where) async {
+    await closeTvPopups(cdp, log: (m, level) => logger.log('$m [$where]', level: level));
+  }
+
+  /// Last vote text logged per pair - a vote is logged when it changes (and
+  /// on every immediate check), not on every cycle.
+  final Map<String, String> _lastVoteText = {};
+
+  void _noteVote(
+    String tvSymbol,
+    AutoCategory category,
+    HybridVote vote,
+    Map<String, dynamic>? existing,
+    bool immediate,
+  ) {
+    final text = vote.describe();
+    if (immediate || _lastVoteText[tvSymbol] != text) {
+      logger.log('$tvSymbol ($category): HYBRID VOTE $text');
+    }
+    _lastVoteText[tvSymbol] = text;
+    // A waiting pair shows why it is not opening (Dashboard reason).
+    if (existing == null && vote.actDirection == null) {
+      final reason = 'Hybrid vote: $text';
+      if (waitingReasons.reasonFor(tvSymbol) != reason) waitingReasons.record(tvSymbol, reason);
+    } else if (waitingReasons.reasonFor(tvSymbol)?.startsWith('Hybrid vote:') ?? false) {
+      // The vote now acts - a stale "below 50%" text must not stay shown.
+      waitingReasons.clear(tvSymbol);
+    }
+  }
+
+  /// 1D / 1W readings for the vote, per pair, kept for [_htfCacheTtl] so a
+  /// sweep does not switch every pair through two more timeframes on every
+  /// check (2026-11-28). A failed chart read is not cached.
+  final Map<String, ({DateTime at, TimeframeState? state})> _htfCache = {};
+  final Map<String, DateTime> _h1ExtendTriedAt = {};
+  static const _htfCacheTtl = Duration(hours: 1);
+
+  /// Reads the unchanged Hybrid technique on [resolution] ('D' or 'W') and
+  /// replays it into a direction, counting only closed candles of [period].
+  /// `failed` = the chart could not be read reliably (nothing decided);
+  /// `state` null = no LL/HH there (the pair is blocked, user's choice).
+  Future<({bool failed, TimeframeState? state})> _higherTimeframeState(
+    CdpClient cdp,
+    AutoCategory category,
+    String tvSymbol,
+    String resolution,
+    Duration period,
+  ) async {
+    final key = '${tvSymbol.toUpperCase()}|$resolution';
+    final cached = _htfCache[key];
+    if (cached != null && DateTime.now().difference(cached.at) < _htfCacheTtl) {
+      return (failed: false, state: cached.state);
+    }
+    final label = resolution == 'W' ? '1W' : '1D';
+    // Same full DATA check as every read (v1.6.41): symbol, loaded, bar spacing.
+    final view = await setChartView(cdp, tvSymbol, resolution);
+    await _noteChartView(view, cdp);
+    if (view.switched) await _closePopups(cdp, '$tvSymbol $resolution');
+    if (!view.ok) {
+      logger.log(
+        '$tvSymbol ($category): $label chart view switch failed (${view.error}) - '
+        'no vote this cycle.',
+        level: 'ERROR',
+      );
+      return (failed: true, state: null);
+    }
+    Future<Worm10Check> read(String what) => readWorm10Signals(
+      cdp,
+      tvSymbol,
+      worm10Script.scriptIdPart,
+      customScripts[1].scriptIdPart,
+      onDebugError: (msg) => logger.log('$tvSymbol ($category) worm10 $label $what: $msg'),
+    );
+    bool same(List<Worm10Event> a, List<Worm10Event> b) =>
+        a.length == b.length &&
+        (a.isEmpty || (a.last.kind == b.last.kind && a.last.time == b.last.time));
+
+    // Same settle rule as 1H after a switch (v1.6.66): the plot can be empty
+    // or still computing for several seconds - two reads 2 s apart must agree
+    // and not be empty. Still empty after 10 tries = no data on this timeframe.
+    var prevCheck = await read('read');
+    var prev = deriveWorm10Events(prevCheck);
+    Worm10Check? stableCheck;
+    var allEmpty = prev.isEmpty;
+    for (var i = 0; i < 10 && stableCheck == null; i++) {
+      await Future<void>.delayed(const Duration(seconds: 2));
+      final nextCheck = await read('settle');
+      final next = deriveWorm10Events(nextCheck);
+      if (next.isNotEmpty) allEmpty = false;
+      if (next.isNotEmpty && same(prev, next)) stableCheck = nextCheck;
+      prev = next;
+      prevCheck = nextCheck;
+    }
+    if (stableCheck == null && !allEmpty) {
+      logger.log(
+        '$tvSymbol ($category): worm10 $label data never stabilized - no vote this cycle.',
+        level: 'ERROR',
+      );
+      return (failed: true, state: null);
+    }
+    final until = lastClosedBarTime(period, DateTime.now());
+    var state = stableCheck == null ? null : worm10StateOfCheck(stableCheck, until);
+    if (state == null && await requestMoreChartHistory(cdp)) {
+      state = worm10StateOfCheck(await read('extended-history read'), until);
+    }
+    _htfCache[key] = (at: DateTime.now(), state: state);
+    logger.log(
+      state == null
+          ? '$tvSymbol ($category): worm10 $label - no LL/HH on closed candles (pair blocked).'
+          : '$tvSymbol ($category): worm10 $label ${state.direction == TradeDirection.long ? 'LONG' : 'SHORT'} '
+              '(from ${worm10EventKindToWire(state.anchor.kind)}@${state.anchor.time}).',
+    );
+    return (failed: false, state: state);
   }
 
   /// Snapshots the confirmed signal that triggered an open, keyed by the
@@ -4166,6 +4164,7 @@ class EngineService {
     // WRONG stop-loss/take-profit levels for whatever's actually open.
     final chartView = await setChartView(cdp, tvSymbol, category.rangeResolution);
     await _noteChartView(chartView, cdp);
+    if (chartView.switched) await _closePopups(cdp, '$tvSymbol range');
     if (!chartView.ok) {
       logger.log(
         '$tvSymbol ($category): chart view switch failed (${chartView.error}) - '
@@ -4348,23 +4347,6 @@ class EngineService {
     }
   }
 
-  /// Whether an [immediate] check may skip the "survive one full extra
-  /// candle" wait for a signal on the bar opened at [barTimeSec] - only if
-  /// that candle has already closed (2026-10-20, per the user - see
-  /// [isCandleClosed]'s doc comment for the live BTC incident). Non-
-  /// immediate checks never skip the wait, exactly as before. Logs when an
-  /// immediate check is held back, so the deferral is visible.
-  bool _immediateMayActOn(bool immediate, int barTimeSec, AutoCategory category, String tvSymbol, String what) {
-    if (!immediate) return false;
-    if (isCandleClosed(barTimeSec, category.candlePeriod, DateTime.now())) return true;
-    logger.log(
-      '$tvSymbol ($category): reverse check - $what@$barTimeSec is on the '
-      'still-forming candle - NOT acting immediately; it goes through the '
-      'normal one-extra-candle wait instead.',
-    );
-    return false;
-  }
-
   /// Ignite is one-shot: "once ignite occurs, this button becomes
   /// unignited" (2026-10-20, per the user). Every open path already
   /// consumes it when [_openPosition] returns true, but on this broker most
@@ -4393,17 +4375,6 @@ class EngineService {
       '$mt5Symbol: ignited pair filled (ticket=$ticket) - ignite used up, '
       'thunder icon back to off.',
     );
-  }
-
-  /// The normal cycle's own wait rule (see [_checkOneSymbol]'s early
-  /// "skipped ENTIRELY until ... the end of the candle immediately after
-  /// the candidate's own bar" gate), re-applied for an immediate check that
-  /// [_immediateMayActOn] held back: immediate checks bypass that early
-  /// gate, so without this a candidate that was ALREADY pending (registered
-  /// by an earlier normal cycle) would be acted on right away, mid-wait.
-  bool _extraCandleWaitStillRunning(int pendingBarTimeSec, AutoCategory category) {
-    final checkAt = pendingBarTimeSec + category.candlePeriod.inSeconds * 2;
-    return DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000 < checkAt;
   }
 
   /// The current (bid, ask) for [mt5Symbol] from Market Watch, or null if
@@ -6180,6 +6151,7 @@ class EngineService {
 
     final chartView = await setChartView(cdp, tvSymbol, category.signalResolution);
     await _noteChartView(chartView, cdp);
+    if (chartView.switched) await _closePopups(cdp, '$tvSymbol 1H');
     if (!chartView.ok) {
       throw StateError('could not switch the chart to $tvSymbol (${chartView.error})');
     }
