@@ -1827,6 +1827,17 @@ not a Windows limitation.
 
 ## 20. Development history and changelog
 
+- **2026-11-28 (v1.6.85+133)** — **A resting order that would breach the 150% floor on its own is
+  cancelled by the app**. Per the user: "why app still did not open more trades while margin is
+  more than 150%" / "i want app to take the action not you" / "dont create any subjective rules".
+  Found live: margin level ~690% (equity 14.12, margin 2.05), but a TRX buy-stop (100 TRX, ~ 
+  notional) placed while nothing was open stayed resting after GALA/AVAX filled; every new trade's
+  floor check counts resting orders, so all pairs read "would take margin level to ~128%" and
+  waited. Now every 30 s, for every resting app order, the same projection a new order faces
+  (); at or below 150% it is cancelled and logged
+  . The pair re-enters on its vote when margin
+  allows. Ignited pairs and manual copies stay exempt (existing rules). Test: resting_floor_test.dart.
+
 - **2026-11-28 (v1.6.84+132)** — **Empty indicator data now triggers the TradingView watchdog;
   popup closing made general**. Per the user ("read the log and check if there are errors since i
   deposit the money ... check everything before build" / "make everything general and applied on

@@ -1165,6 +1165,8 @@ class EngineService {
       // [RiskGate.shouldCancelRestingOrders].
       if (risk.shouldCancelRestingOrders) {
         await _cancelAllRestingPendingOrders();
+      } else if (equity != null && margin != null && margin > 0) {
+        await _cancelRestingOrdersOverFloor(equity, margin);
       }
     } catch (e, st) {
       logger.log('Margin gate refresh failed: $e\n$st', level: 'ERROR');
@@ -1401,7 +1403,44 @@ class EngineService {
   /// become more lower than 150%"). Deliberately only cancels ORDERS, never
   /// touches an already-triggered, genuinely open POSITION - this gate
   /// stops NEW exposure from being added, it never closes anything live.
-  Future<void> _cancelAllRestingPendingOrders() async {
+  /// A resting order that would, on its own, take margin to or below the
+  /// 150% floor once it fills is cancelled too (2026-11-28, per the user:
+  /// "why app still did not open more trades while margin is more than
+  /// 150%" / "i want app to take the action"). Found live: a TRX buy-stop
+  /// (100 TRX, ~$30) placed while nothing else was open (no floor applies
+  /// then) stayed resting after GALA/AVAX filled; margin was ~690% but every
+  /// new trade's floor check counts resting orders, so all pairs read "would
+  /// take margin level to ~128%" and waited. Same test a NEW order faces
+  /// ([_marginFloorBlockReason]); the pair re-enters on its vote when the
+  /// margin allows. Ignited pairs and manual copies stay exempt.
+  Future<void> _cancelRestingOrdersOverFloor(double equity, double margin) async {
+    final open = await mt5.getOpenPositions();
+    double num0(Object? v) => v is num ? v.toDouble() : double.tryParse('$v') ?? 0;
+    var exposure = 0.0;
+    for (final p in (open['positions'] as List? ?? const []).cast<Map<String, dynamic>>()) {
+      exposure += num0(p['volume']) * num0(p['contract_size']) * num0(p['price_open']);
+    }
+    if (exposure <= 0) return;
+    await _cancelAllRestingPendingOrders(
+      reasonFor: (order) {
+        final notional = num0(order['volume_current']) * num0(order['contract_size']) * num0(order['price_order']);
+        final projected = RiskGate.projectedMarginLevel(
+          equity: equity,
+          margin: margin,
+          exposureNotional: exposure,
+          newNotional: notional,
+        );
+        if (projected == null || projected > RiskGate.marginGateThresholdPct) return null;
+        return 'if it filled, margin level would drop to ${projected.toStringAsFixed(1)}% '
+            '(floor ${RiskGate.marginGateThresholdPct.toStringAsFixed(0)}%) - it blocked every new trade';
+      },
+    );
+  }
+
+  /// [reasonFor] (optional): cancel only orders it returns a reason for.
+  Future<void> _cancelAllRestingPendingOrders({
+    String? Function(Map<String, dynamic> order)? reasonFor,
+  }) async {
     // Keep this store from growing unbounded (2026-10-15) - see
     // [ManualCopyPendingOrderStore.pruneOlderThan]'s own doc comment.
     manualCopyPendingOrders.pruneOlderThan(const Duration(minutes: 10));
@@ -1440,6 +1479,8 @@ class EngineService {
           }
           continue;
         }
+        final why = reasonFor?.call(order);
+        if (reasonFor != null && why == null) continue;
         if (manualCopyPendingOrders.isPending(orderTicket)) {
           if (_exemptOrdersLogged.add(orderTicket)) {
             logger.log(
@@ -1461,8 +1502,10 @@ class EngineService {
             continue;
           }
           logger.log(
-            'MARGIN GATE: cancelled resting pending order $orderTicket '
-            '($symbol) - margin level too low to let it trigger.',
+            why == null
+                ? 'MARGIN GATE: cancelled resting pending order $orderTicket '
+                    '($symbol) - margin level too low to let it trigger.'
+                : 'MARGIN FLOOR: cancelled resting pending order $orderTicket ($symbol) - $why.',
           );
         } catch (e) {
           logger.log(
