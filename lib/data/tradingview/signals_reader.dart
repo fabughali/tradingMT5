@@ -484,8 +484,11 @@ Future<Worm10Check> readWorm10Signals(
 // time, and the two snapshots are merged only when they agree on the bar. A
 // popup that appears between "before" and "after" a read is closed (X only)
 // and that script is read once more; a second popup, a missing script, a
-// symbol/loading mismatch, or a bar-time disagreement is a hard failure - the
-// caller skips the whole cycle and caches nothing.
+// symbol/loading mismatch, or a bar-time disagreement between two populated
+// snapshots is a hard failure - the caller skips the whole cycle and caches
+// nothing. A script whose data window has not populated yet (barTime <= 0) is
+// an empty, NOT-READY snapshot, not a failed read: the caller's settle ladder
+// waits it out instead of tripping the TradingView watchdog (v1.6.87).
 // ============================================================================
 
 class Worm10ReadResult {
@@ -517,6 +520,12 @@ class SequentialScriptSnapshot {
   });
 
   final int barTime;
+
+  /// False until TradingView has actually populated this script's data window
+  /// for the switched chart. Zero is the sentinel for "not ready", never a
+  /// real bar time to merge against.
+  bool get hasBars => barTime > 0;
+
   final List<Signal> zigzagSignals;
   final List<Signal> supertrendSignals;
   final List<RsiZoneSample> rsiZones;
@@ -530,6 +539,23 @@ class SequentialScriptSnapshot {
   required SequentialScriptSnapshot spy,
   required SequentialScriptSnapshot worm,
 }) {
+  // A script that has not populated yet has no bar to merge on. Return an
+  // explicitly not-ready check (null bar time, no signals, no zones) instead
+  // of a "bar-time mismatch" error: the caller skips this cycle and waits,
+  // without counting it as bad indicator data (v1.6.87).
+  if (!spy.hasBars || !worm.hasBars) {
+    return (
+      check: Worm10Check(
+        symbol: symbol,
+        zigzag: BuySellCheck(symbol: symbol, signals: const [], latestBarTime: null),
+        supertrend: BuySellCheck(symbol: symbol, signals: const [], latestBarTime: null),
+        rsiZones: const [],
+        latestBarTime: null,
+      ),
+      error: null,
+    );
+  }
+
   final snapshots = <String, Map<int, SequentialScriptSnapshot>>{
     'spy': {spy.barTime: spy},
     'worm': {worm.barTime: worm},
@@ -687,10 +713,11 @@ Future<SequentialScriptSnapshot> _readSpySnapshot(
   final raw = await cdp.evaluate(expr) as Map<String, dynamic>?;
   final error = raw?['error'];
   if (error != null) throw FormatException(error.toString());
-  final barTime = (raw?['latestBarTime'] as num?)?.toInt();
-  if (barTime == null || barTime <= 0) {
-    throw const FormatException('spy_9_26 has no bar time - refusing to snapshot');
-  }
+  final rawBarTime = (raw?['latestBarTime'] as num?)?.toInt() ?? 0;
+  // Empty/zero bar time = this script has not populated for the switched
+  // chart yet. Keep an empty in-memory snapshot so the caller can wait for
+  // real bars; it is NOT a failed read (v1.6.87).
+  final barTime = rawBarTime > 0 ? rawBarTime : 0;
   final zones = ((raw?['rsiZones'] as List?) ?? const [])
       .cast<Map<String, dynamic>>()
       .map(
@@ -811,10 +838,11 @@ Future<SequentialScriptSnapshot> _readWormSnapshot(
   final raw = await cdp.evaluate(expr) as Map<String, dynamic>?;
   final error = raw?['error'];
   if (error != null) throw FormatException(error.toString());
-  final barTime = (raw?['latestBarTime'] as num?)?.toInt();
-  if (barTime == null || barTime <= 0) {
-    throw const FormatException('worm_10_26 has no bar time - refusing to snapshot');
-  }
+  final rawBarTime = (raw?['latestBarTime'] as num?)?.toInt() ?? 0;
+  // Same not-ready rule as spy_9_26: an unpopulated worm data window is an
+  // empty snapshot for the settle ladder, not a hard read failure that would
+  // reload/restart TradingView on every pair (v1.6.87).
+  final barTime = rawBarTime > 0 ? rawBarTime : 0;
   final zigzag = ((raw?['zigzagSignals'] as List?) ?? const [])
       .cast<Map<String, dynamic>>()
       .map(Signal.fromJson)

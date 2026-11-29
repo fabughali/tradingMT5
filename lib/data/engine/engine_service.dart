@@ -3333,12 +3333,15 @@ class EngineService {
     // chart already showing the right symbol.
     if (chartView.switched) {
       var stable = false;
+      var sawWormData = false;
       // v1.6.66 (2026-11-05, per the user: "margin is too high but no open
       // trades"): after a switch the worm_10_26 plot data can be EMPTY for
       // 4-8s (sampled live: TRX/UNI 0 rows, XLM 0 rows until ~8s later).
       // Two empty reads used to "agree" and count as stable, so most pairs
       // logged "no worm10 event yet" and were skipped. An empty read is
       // never stable - wait for real data (up to 10 x 2s).
+      // v1.6.87: an all-empty ladder is "not populated yet", not bad data -
+      // skip the cycle quietly instead of tripping the TradingView watchdog.
       const settleAttempts = 10;
       for (var attempt = 0; attempt < settleAttempts; attempt++) {
         await Future<void>.delayed(const Duration(seconds: 2));
@@ -3354,6 +3357,7 @@ class EngineService {
           return;
         }
         final recheck = recheckResult.check!;
+        if (recheck.latestBarTime != null) sawWormData = true;
         final prevLast = check.zigzag.signals.isEmpty ? null : check.zigzag.signals.last;
         final nextLast = recheck.zigzag.signals.isEmpty ? null : recheck.zigzag.signals.last;
         final agree = nextLast != null && prevLast?.time == nextLast.time && prevLast?.tag == nextLast.tag;
@@ -3371,6 +3375,13 @@ class EngineService {
         );
       }
       if (!stable) {
+        if (!sawWormData) {
+          logger.log(
+            '$tvSymbol ($category): worm10 indicator data not populated after '
+            'switching charts - skipping this cycle.',
+          );
+          return;
+        }
         logger.log(
           '$tvSymbol ($category): worm10 signal data never stabilized after '
           'switching charts - skipping this cycle rather than risk acting on '
@@ -3400,8 +3411,18 @@ class EngineService {
       events = deriveWorm10Events(check);
     }
     if (events.isEmpty) {
-      logger.log('$tvSymbol ($category): no worm10 event yet, skipping cycle.');
-      await _noteIndicatorData(false, cdp, tvSymbol);
+      // v1.6.87: an unpopulated data window is a quiet skip. Only a genuinely
+      // loaded chart with no confirmed event is counted as bad indicator data
+      // for the TradingView watchdog.
+      if (check.latestBarTime == null) {
+        logger.log(
+          '$tvSymbol ($category): worm10 indicator data not populated yet, '
+          'skipping cycle.',
+        );
+      } else {
+        logger.log('$tvSymbol ($category): no worm10 event yet, skipping cycle.');
+        await _noteIndicatorData(false, cdp, tvSymbol);
+      }
       return;
     }
     await _noteIndicatorData(true, cdp, tvSymbol);
@@ -4088,13 +4109,19 @@ class EngineService {
 
     final label = resolution == 'W' ? '1W' : '1D';
     final lastGoodRef = higherTimeframeReferences.peek(tvSymbol, resolution);
-    Future<({bool failed, TimeframeState? state})> fail(String reason) async {
+    Future<({bool failed, TimeframeState? state})> fail(
+      String reason, {
+      bool noteIndicatorData = true,
+    }) async {
       logger.log(
         '$tvSymbol ($category): $label $reason - no vote this cycle; '
         'keeping last-good boRef ${lastGoodRef?.wire ?? 'none'}.',
         level: 'ERROR',
       );
-      await _noteIndicatorData(false, cdp, '$tvSymbol $label');
+      // v1.6.87: "indicator has not populated" is a quiet skip, not bad data.
+      if (noteIndicatorData) {
+        await _noteIndicatorData(false, cdp, '$tvSymbol $label');
+      }
       return (failed: true, state: null);
     }
 
@@ -4149,7 +4176,7 @@ class EngineService {
     var sourceCheck = stableCheck ?? prevCheck;
     var closedBarTime = closedBarTimeOf(sourceCheck);
     if (closedBarTime == null) {
-      return fail('no trustworthy TradingView bar time');
+      return fail('no trustworthy TradingView bar time', noteIndicatorData: false);
     }
     var state = stableCheck == null
         ? null
@@ -4159,7 +4186,9 @@ class EngineService {
       if (!extended.ok) return fail(extended.error ?? 'extended-history read failed');
       final extendedCheck = extended.check!;
       final extendedClosed = closedBarTimeOf(extendedCheck);
-      if (extendedClosed == null) return fail('extended read had no bar time');
+      if (extendedClosed == null) {
+        return fail('extended read had no bar time', noteIndicatorData: false);
+      }
       closedBarTime = extendedClosed;
       state = worm10StateOfCheck(extendedCheck, closedBarTime);
     }

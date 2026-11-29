@@ -1839,6 +1839,22 @@ not a Windows limitation.
 
 ## 20. Development history and changelog
 
+- **2026-11-30 (v1.6.87+135)** — **Sequential-read not-ready fix after the v1.6.86 live
+  watch.** The first live sweep on v1.6.86 logged `worm_10_26 has no bar time - refusing to
+  snapshot` on nearly every pair: after a chart switch the worm data window is briefly empty,
+  and v1.6.86 treated that as a hard read failure, so each pair skipped immediately and called
+  `_noteIndicatorData(false)` three times in a row. That drove repeated TradingView reloads,
+  force-kills, and finally the 3-force-kill/30-min cap. No trade was opened or closed; the 9
+  positions stayed unchanged and the margin gate stayed below 150%. Fix: a zero/missing bar time
+  now produces an **empty not-ready snapshot** (never a bar-time mismatch, never cached as a
+  vote, never counted as bad indicator data). The existing 1H settle ladder waits for real bars;
+  an all-empty ladder and an HTF read with no trustworthy bar time are quiet skips. Genuine hard
+  failures (missing script, symbol/loading mismatch, plot columns not found, a second popup, a
+  bar-time disagreement between two populated snapshots, or a loaded chart with no confirmed
+  event) still skip the cycle and still feed the watchdog exactly as before.
+  Test: `signals_sequential_test.dart` (empty spy and empty worm cases added).
+  Verification: `flutter analyze` and the full test suite were re-run before release.
+
 - **2026-11-30 (v1.6.86+134)** — **Three approved changes shipped after a full source
   backup** at `D:\tradingMT5_backup_src_20261130_005947`. The running v1.6.85+133 engine was
   watched read-only until the new installer was ready; Power was then turned off by the user
