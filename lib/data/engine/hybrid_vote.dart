@@ -14,6 +14,15 @@ import 'worm10_decision.dart';
 /// Hybrid technique in `worm10_decision.dart` ([deriveWorm10Events] +
 /// [worm10DecisionFor]).
 
+/// Entry-strength lock (2026-11-30, per the user): a trade that opened on an
+/// N% vote is only closed by an opposite vote of at least N%. So an entry at
+/// 100% waits for an opposite 100%; 70% closes on 70% or 100%; 50% closes on
+/// 50% or above.
+bool shouldCloseOnOppositeVote({
+  required int entryScore,
+  required int currentScore,
+}) => currentScore >= entryScore;
+
 /// The direction one timeframe currently says, replayed the same way the
 /// retroactive audit does: start at the latest LL/HH (OPEN1) event, then walk
 /// every later event forward through [worm10DecisionFor].

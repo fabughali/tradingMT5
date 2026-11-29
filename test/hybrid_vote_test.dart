@@ -48,6 +48,24 @@ void main() {
     });
   });
 
+  group('entry-strength lock (opposite close)', () {
+    test('100% entry holds against 50% and 70%, closes on 100%', () {
+      expect(shouldCloseOnOppositeVote(entryScore: 100, currentScore: 50), isFalse);
+      expect(shouldCloseOnOppositeVote(entryScore: 100, currentScore: 70), isFalse);
+      expect(shouldCloseOnOppositeVote(entryScore: 100, currentScore: 100), isTrue);
+    });
+    test('70% entry holds against 50%, closes on 70% and 100%', () {
+      expect(shouldCloseOnOppositeVote(entryScore: 70, currentScore: 50), isFalse);
+      expect(shouldCloseOnOppositeVote(entryScore: 70, currentScore: 70), isTrue);
+      expect(shouldCloseOnOppositeVote(entryScore: 70, currentScore: 100), isTrue);
+    });
+    test('50% entry closes on any acting opposite vote', () {
+      expect(shouldCloseOnOppositeVote(entryScore: 50, currentScore: 50), isTrue);
+      expect(shouldCloseOnOppositeVote(entryScore: 50, currentScore: 70), isTrue);
+      expect(shouldCloseOnOppositeVote(entryScore: 50, currentScore: 100), isTrue);
+    });
+  });
+
   group('worm10StateOf replay', () {
     test('no OPEN1 event -> null', () {
       expect(worm10StateOf([ev(Worm10EventKind.zigzagBuy, 10)], eligibleUntilSec: 100), isNull);

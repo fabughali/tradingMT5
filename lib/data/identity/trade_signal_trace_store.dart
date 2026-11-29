@@ -52,6 +52,7 @@ class PendingOpenIntent {
     required this.barTime,
     required this.worm10,
     required this.placedAt,
+    this.entryVoteScore,
   });
 
   final String signal;
@@ -62,11 +63,16 @@ class PendingOpenIntent {
   final bool worm10;
   final DateTime placedAt;
 
+  /// Vote strength at the moment the order was placed, carried through to a
+  /// late fill so the entry-strength lock survives the pending fallback.
+  final int? entryVoteScore;
+
   Map<String, dynamic> toJson() => {
     'signal': signal,
     'bar_time': barTime,
     'worm10': worm10,
     'placed_at': placedAt.toUtc().toIso8601String(),
+    if (entryVoteScore != null) 'entry_vote_score': entryVoteScore,
   };
 
   static PendingOpenIntent? fromJson(Object? raw) {
@@ -79,6 +85,7 @@ class PendingOpenIntent {
       barTime: barTime.toInt(),
       worm10: raw['worm10'] == true,
       placedAt: DateTime.tryParse(raw['placed_at'] as String? ?? '') ?? DateTime.now().toUtc(),
+      entryVoteScore: (raw['entry_vote_score'] as num?)?.toInt(),
     );
   }
 }

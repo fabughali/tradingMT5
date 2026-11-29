@@ -10,6 +10,7 @@ import '../identity/baseline_stop_strike_store.dart';
 import '../identity/bot_category_store.dart';
 import '../identity/entry_signal_store.dart';
 import '../identity/first_open_store.dart';
+import '../identity/higher_timeframe_reference_store.dart';
 import '../identity/last_checked_store.dart';
 import '../identity/last_tag_store.dart';
 import '../identity/new_pair_wait_store.dart';
@@ -167,6 +168,7 @@ class EngineService {
     baselineStopStrikes = BaselineStopStrikeStore(storage);
     worm10Pending = Worm10PendingSignalStore(storage);
     worm10EntrySignals = Worm10EntrySignalStore(storage);
+    higherTimeframeReferences = HigherTimeframeReferenceStore(storage);
     signalTrace = TradeSignalTraceStore(storage);
     pnlSeries = PnlSeriesStore(storage);
     // Backfill [firstOpen] from every past trade this app has ever closed,
@@ -265,6 +267,7 @@ class EngineService {
   late final BaselineStopStrikeStore baselineStopStrikes;
   late final Worm10PendingSignalStore worm10Pending;
   late final Worm10EntrySignalStore worm10EntrySignals;
+  late final HigherTimeframeReferenceStore higherTimeframeReferences;
   late final TradeSignalTraceStore signalTrace;
   late final PnlSeriesStore pnlSeries;
 
@@ -2312,6 +2315,7 @@ class EngineService {
               ? worm10EventKindToWire(worm10Snapshot!.updateKind!)
               : openSnapshot?.updateTag,
           updateSignalAt: worm10Snapshot?.updateTime ?? openSnapshot?.updateTime,
+          entryVoteScore: worm10Snapshot?.entryVoteScore ?? openSnapshot?.entryVoteScore,
           stopReason: stopReason,
           detail: detail,
           realizedProfitPercent: realizedProfitPercent,
@@ -3307,13 +3311,17 @@ class EngineService {
       );
       return;
     }
-    var check = await readWorm10Signals(
-      cdp,
-      tvSymbol,
-      worm10Script.scriptIdPart,
-      customScripts[1].scriptIdPart,
-      onDebugError: (msg) => logger.log('$tvSymbol ($category) worm10 signal: $msg'),
-    );
+    final firstRead = await _readWorm10Sequential(cdp, category, tvSymbol, '1H initial');
+    if (!firstRead.ok) {
+      logger.log(
+        '$tvSymbol ($category): sequential indicator read failed '
+        '(${firstRead.error}) - skipping this cycle.',
+        level: 'ERROR',
+      );
+      await _noteIndicatorData(false, cdp, '$tvSymbol ($category) 1H');
+      return;
+    }
+    var check = firstRead.check!;
     // 2026-10-18, per a real confirmed bug - [chartView.ok] only means the
     // chart's symbol LABEL switched; the worm_10_26/spy_9_26 scripts' own
     // computed plot data can still lag behind that for a few seconds
@@ -3334,13 +3342,18 @@ class EngineService {
       const settleAttempts = 10;
       for (var attempt = 0; attempt < settleAttempts; attempt++) {
         await Future<void>.delayed(const Duration(seconds: 2));
-        final recheck = await readWorm10Signals(
-          cdp,
-          tvSymbol,
-          worm10Script.scriptIdPart,
-          customScripts[1].scriptIdPart,
-          onDebugError: (msg) => logger.log('$tvSymbol ($category) worm10 settle recheck: $msg'),
-        );
+        final recheckResult =
+            await _readWorm10Sequential(cdp, category, tvSymbol, '1H settle');
+        if (!recheckResult.ok) {
+          logger.log(
+            '$tvSymbol ($category): sequential settle re-read failed '
+            '(${recheckResult.error}) - skipping this cycle.',
+            level: 'ERROR',
+          );
+          await _noteIndicatorData(false, cdp, '$tvSymbol ($category) 1H');
+          return;
+        }
+        final recheck = recheckResult.check!;
         final prevLast = check.zigzag.signals.isEmpty ? null : check.zigzag.signals.last;
         final nextLast = recheck.zigzag.signals.isEmpty ? null : recheck.zigzag.signals.last;
         final agree = nextLast != null && prevLast?.time == nextLast.time && prevLast?.tag == nextLast.tag;
@@ -3372,13 +3385,18 @@ class EngineService {
     // Same extra-retry treatment as every other technique's own signal read.
     for (var i = 0; i < 2 && events.isEmpty && immediate; i++) {
       await Future<void>.delayed(const Duration(seconds: 5));
-      check = await readWorm10Signals(
-        cdp,
-        tvSymbol,
-        worm10Script.scriptIdPart,
-        customScripts[1].scriptIdPart,
-        onDebugError: (msg) => logger.log('$tvSymbol ($category) worm10 signal retry: $msg'),
-      );
+      final retryResult =
+          await _readWorm10Sequential(cdp, category, tvSymbol, '1H retry');
+      if (!retryResult.ok) {
+        logger.log(
+          '$tvSymbol ($category): sequential signal retry failed '
+          '(${retryResult.error}) - skipping this cycle.',
+          level: 'ERROR',
+        );
+        await _noteIndicatorData(false, cdp, '$tvSymbol ($category) 1H');
+        return;
+      }
+      check = retryResult.check!;
       events = deriveWorm10Events(check);
     }
     if (events.isEmpty) {
@@ -3439,14 +3457,22 @@ class EngineService {
             'returned extended=$extended (had $eventsBefore events loaded before).',
           );
           if (extended) {
-            final reread = await readWorm10Signals(
+            final rereadResult = await _readWorm10Sequential(
               cdp,
+              category,
               tvSymbol,
-              worm10Script.scriptIdPart,
-              customScripts[1].scriptIdPart,
-              onDebugError: (msg) => logger.log('$tvSymbol ($category) worm10 extended-history read: $msg'),
+              '1H extended-history',
             );
-            auditEvents = deriveWorm10Events(reread);
+            if (!rereadResult.ok) {
+              logger.log(
+                '$tvSymbol ($category): sequential extended-history read failed '
+                '(${rereadResult.error}) - skipping this cycle.',
+                level: 'ERROR',
+              );
+              await _noteIndicatorData(false, cdp, '$tvSymbol ($category) 1H');
+              return;
+            }
+            auditEvents = deriveWorm10Events(rereadResult.check!);
             case1Events = auditEvents
                 .where((e) => e.kind == Worm10EventKind.buyOpen1 || e.kind == Worm10EventKind.sellOpen1)
                 .toList()
@@ -3573,14 +3599,22 @@ class EngineService {
               // audit only ever runs ONCE per ticket, so that bad read
               // would have been permanently baked in with no chance to
               // self-correct).
-              final recheck = await readWorm10Signals(
+              final recheckResult = await _readWorm10Sequential(
                 cdp,
+                category,
                 tvSymbol,
-                worm10Script.scriptIdPart,
-                customScripts[1].scriptIdPart,
-                onDebugError: (msg) => logger.log('$tvSymbol ($category) worm10 audit Start recheck: $msg'),
+                '1H audit Start recheck',
               );
-              final recheckEvents = deriveWorm10Events(recheck);
+              if (!recheckResult.ok) {
+                logger.log(
+                  '$tvSymbol ($category): sequential audit Start re-read failed '
+                  '(${recheckResult.error}) - skipping this cycle.',
+                  level: 'ERROR',
+                );
+                await _noteIndicatorData(false, cdp, '$tvSymbol ($category) 1H');
+                return;
+              }
+              final recheckEvents = deriveWorm10Events(recheckResult.check!);
               final stillThere = recheckEvents.any((e) => e.kind == trueStart.kind && e.time == trueStart.time);
               if (!stillThere) {
                 logger.log(
@@ -3591,7 +3625,11 @@ class EngineService {
               } else {
                 worm10EntrySignals.record(
                   auditTicket,
-                  Worm10EntrySignalSnapshot(kind: trueStart.kind, barTime: trueStart.time),
+                  Worm10EntrySignalSnapshot(
+                    kind: trueStart.kind,
+                    barTime: trueStart.time,
+                    entryVoteScore: worm10EntrySignals.peek(auditTicket)?.entryVoteScore,
+                  ),
                 );
                 _trace(
                   auditTicket,
@@ -3640,14 +3678,18 @@ class EngineService {
     // technique's own signal read.
     for (var i = 0; i < 2; i++) {
       await Future<void>.delayed(const Duration(seconds: 10));
-      final recheck = await readWorm10Signals(
-        cdp,
-        tvSymbol,
-        worm10Script.scriptIdPart,
-        customScripts[1].scriptIdPart,
-        onDebugError: (msg) => logger.log('$tvSymbol ($category) worm10 recheck: $msg'),
-      );
-      final recheckEvents = deriveWorm10Events(recheck);
+      final recheckResult =
+          await _readWorm10Sequential(cdp, category, tvSymbol, '1H recheck');
+      if (!recheckResult.ok) {
+        logger.log(
+          '$tvSymbol ($category): sequential confirmation re-read failed '
+          '(${recheckResult.error}) - skipping this cycle.',
+          level: 'ERROR',
+        );
+        await _noteIndicatorData(false, cdp, '$tvSymbol ($category) 1H');
+        return;
+      }
+      final recheckEvents = deriveWorm10Events(recheckResult.check!);
       final recheckLatest = recheckEvents.isEmpty ? null : recheckEvents.last;
       if (recheckLatest == null || recheckLatest.kind != latest.kind || recheckLatest.time != latest.time) {
         logger.log(
@@ -3682,13 +3724,22 @@ class EngineService {
     if (h1 == null && (extendTried == null || DateTime.now().difference(extendTried) >= _htfCacheTtl)) {
       _h1ExtendTriedAt[barKey] = DateTime.now();
       if (await requestMoreChartHistory(cdp)) {
-        h1Check = await readWorm10Signals(
+        final extendedRead = await _readWorm10Sequential(
           cdp,
+          category,
           tvSymbol,
-          worm10Script.scriptIdPart,
-          customScripts[1].scriptIdPart,
-          onDebugError: (msg) => logger.log('$tvSymbol ($category) worm10 1H extended-history read: $msg'),
+          '1H vote extended-history',
         );
+        if (!extendedRead.ok) {
+          logger.log(
+            '$tvSymbol ($category): sequential 1H extended read failed '
+            '(${extendedRead.error}) - no vote this cycle.',
+            level: 'ERROR',
+          );
+          await _noteIndicatorData(false, cdp, '$tvSymbol ($category) 1H');
+          return;
+        }
+        h1Check = extendedRead.check!;
         h1 = worm10StateOfCheck(h1Check, h1Until);
       }
     }
@@ -3696,11 +3747,29 @@ class EngineService {
       _noteVote(tvSymbol, category, const HybridVote(h1: null, d1: null, w1: null), existing, immediate);
       return;
     }
-    final d1 = await _higherTimeframeState(cdp, category, tvSymbol, 'D', const Duration(days: 1));
+    // boRef is only meaningful for a running trade or a resting app order;
+    // never create/refresh one for a flat pair just because the vote was read.
+    final hasTradeContext =
+        existing != null || await _hasPendingAppOrder(mt5Symbol, category);
+    final d1 = await _higherTimeframeState(
+      cdp,
+      category,
+      tvSymbol,
+      'D',
+      const Duration(days: 1),
+      hasTradeContext: hasTradeContext,
+    );
     if (d1.failed) return; // chart read failed - nothing is decided this cycle
     final w1 = d1.state == null
         ? null
-        : await _higherTimeframeState(cdp, category, tvSymbol, 'W', const Duration(days: 7));
+        : await _higherTimeframeState(
+            cdp,
+            category,
+            tvSymbol,
+            'W',
+            const Duration(days: 7),
+            hasTradeContext: hasTradeContext,
+          );
     if (w1 != null && w1.failed) return;
     final vote = HybridVote(h1: h1.direction, d1: d1.state?.direction, w1: w1?.state?.direction);
     _noteVote(tvSymbol, category, vote, existing, immediate);
@@ -3743,6 +3812,7 @@ class EngineService {
         syntheticSignal(act),
         worm10OpenKindWire: anchorWire,
         worm10OpenAt: anchor.time,
+        entryVoteScore: vote.score,
       )) {
         if (ignited) ignitedPairs.consume(tvSymbol);
       }
@@ -3757,8 +3827,45 @@ class EngineService {
         (existing['action'] as String?) == 'sell' ? TradeDirection.short : TradeDirection.long;
 
     if (currentDirection != act) {
-      // FLIP: the vote says the other side at >= 50%. Not pre-gated - closing
-      // a wrong-way trade is right even if the new side can't open.
+      // FLIP: the vote says the other side at >= 50%. Entry-strength lock
+      // (2026-11-30): a 100% entry waits for an opposite 100%, a 70% entry
+      // for 70%+, a 50% entry for 50%+. Still not pre-gated by margin: once
+      // the lock is satisfied, closing a wrong-way trade stays right even if
+      // the new side cannot open.
+      final flipTicket = _parseTicket(existing['position_id']);
+      var flipSnapshot = flipTicket == null ? null : worm10EntrySignals.peek(flipTicket);
+      if (flipTicket != null && flipSnapshot == null) {
+        flipSnapshot = Worm10EntrySignalSnapshot(
+          kind: anchor.kind,
+          barTime: anchor.time,
+          entryVoteScore: vote.score,
+        );
+        worm10EntrySignals.record(flipTicket, flipSnapshot);
+        logger.log(
+          '$tvSymbol ($category): entry-strength lock - legacy ticket $flipTicket '
+          'adopted current vote ${vote.score}% as its entry strength.',
+        );
+      } else if (flipTicket != null &&
+          flipSnapshot != null &&
+          flipSnapshot.entryVoteScore == null) {
+        final adopted = flipSnapshot.withEntryVoteScore(vote.score);
+        flipSnapshot = adopted;
+        worm10EntrySignals.record(flipTicket, adopted);
+        logger.log(
+          '$tvSymbol ($category): entry-strength lock - legacy ticket $flipTicket '
+          'adopted current vote ${vote.score}% as its entry strength.',
+        );
+      }
+      final entryScore = flipSnapshot?.entryVoteScore;
+      if (entryScore != null &&
+          !shouldCloseOnOppositeVote(entryScore: entryScore, currentScore: vote.score)) {
+        logger.log(
+          '$tvSymbol ($category): HYBRID VOTE - entry-strength lock HOLDS running '
+          '${currentDirection == TradeDirection.long ? 'BUY' : 'SELL'}: opposite ${vote.score}% '
+          '< entry $entryScore% (${vote.describe()}).',
+        );
+        return;
+      }
       logger.log(
         '$tvSymbol ($category): HYBRID VOTE - running ${currentDirection == TradeDirection.long ? 'BUY' : 'SELL'} '
         'but the vote says $actName - closing and opening $actName (${vote.describe()}).',
@@ -3770,7 +3877,8 @@ class EngineService {
         mt5Symbol,
         existing,
         stopReason: 'opposite_signal',
-        detail: 'Closed automatically: the 1H/1D/1W Hybrid vote says $actName (${vote.describe()}).',
+        detail: 'Closed automatically: the 1H/1D/1W Hybrid vote says $actName (${vote.describe()}).'
+            '${entryScore != null ? ' Entry-strength lock satisfied: entry $entryScore%, opposite ${vote.score}%.' : ''}',
         worm10CloseKindWire: anchorWire,
         worm10CloseAt: anchor.time,
       );
@@ -3889,6 +3997,37 @@ class EngineService {
     await closeTvPopups(cdp, log: (m, level) => logger.log('$m [$where]', level: level));
   }
 
+  /// Sequential spy -> worm read (2026-11-30 item 2). Every 1H/1D/1W vote
+  /// read funnels through here so a failed or partial read is a skipped
+  /// cycle, never a cached vote.
+  Future<Worm10ReadResult> _readWorm10Sequential(
+    CdpClient cdp,
+    AutoCategory category,
+    String tvSymbol,
+    String what,
+  ) =>
+      readWorm10SignalsSequential(
+        cdp,
+        tvSymbol,
+        worm10Script.scriptIdPart,
+        customScripts[1].scriptIdPart,
+        onDebugError: (msg) => logger.log('$tvSymbol ($category) worm10 $what: $msg'),
+        onPopup: (stage, popups) => logger.log(
+          '$tvSymbol ($category): TV POPUP appeared during $stage read of $what '
+          '(closed by X): ${popups.join(', ')} - re-reading that script once.',
+          level: 'WARNING',
+        ),
+      );
+
+  /// Last-good boRef text for the Dashboard's waiting reason (2026-11-30).
+  String _boRefSuffix(String tvSymbol) {
+    final refs = <String>[
+      for (final r in const ['D', 'W'])
+        higherTimeframeReferences.peek(tvSymbol, r)?.wire ?? '',
+    ].where((s) => s.isNotEmpty).toList();
+    return refs.isEmpty ? '' : ' | boRef ${refs.join(' ')}';
+  }
+
   /// Last vote text logged per pair - a vote is logged when it changes (and
   /// on every immediate check), not on every cycle.
   final Map<String, String> _lastVoteText = {};
@@ -3907,7 +4046,7 @@ class EngineService {
     _lastVoteText[tvSymbol] = text;
     // A waiting pair shows why it is not opening (Dashboard reason).
     if (existing == null && vote.actDirection == null) {
-      final reason = 'Hybrid vote: $text';
+      final reason = 'Hybrid vote: $text${_boRefSuffix(tvSymbol)}';
       if (waitingReasons.reasonFor(tvSymbol) != reason) waitingReasons.record(tvSymbol, reason);
     } else if (waitingReasons.reasonFor(tvSymbol)?.startsWith('Hybrid vote:') ?? false) {
       // The vote now acts - a stale "below 50%" text must not stay shown.
@@ -3918,7 +4057,7 @@ class EngineService {
   /// 1D / 1W readings for the vote, per pair, kept for [_htfCacheTtl] so a
   /// sweep does not switch every pair through two more timeframes on every
   /// check (2026-11-28). A failed chart read is not cached.
-  final Map<String, ({DateTime at, TimeframeState? state})> _htfCache = {};
+  final Map<String, ({DateTime at, int closedBarTime, TimeframeState? state})> _htfCache = {};
   final Map<String, DateTime> _h1ExtendTriedAt = {};
   static const _htfCacheTtl = Duration(hours: 1);
 
@@ -3931,47 +4070,59 @@ class EngineService {
     AutoCategory category,
     String tvSymbol,
     String resolution,
-    Duration period,
-  ) async {
+    Duration period, {
+    required bool hasTradeContext,
+  }) async {
     final key = '${tvSymbol.toUpperCase()}|$resolution';
+    final now = DateTime.now();
     final cached = _htfCache[key];
-    if (cached != null && DateTime.now().difference(cached.at) < _htfCacheTtl) {
+    // The wall-clock value is only a cheap "a new bar MAY have closed" hint.
+    // The authoritative closed bar time always comes from TradingView's own
+    // loaded bar below (2026-11-30 item 3: follow the candle, not UTC).
+    final wallClosedHint = lastClosedBarTime(period, now);
+    if (cached != null &&
+        now.difference(cached.at) < _htfCacheTtl &&
+        cached.closedBarTime >= wallClosedHint) {
       return (failed: false, state: cached.state);
     }
+
     final label = resolution == 'W' ? '1W' : '1D';
+    final lastGoodRef = higherTimeframeReferences.peek(tvSymbol, resolution);
+    Future<({bool failed, TimeframeState? state})> fail(String reason) async {
+      logger.log(
+        '$tvSymbol ($category): $label $reason - no vote this cycle; '
+        'keeping last-good boRef ${lastGoodRef?.wire ?? 'none'}.',
+        level: 'ERROR',
+      );
+      await _noteIndicatorData(false, cdp, '$tvSymbol $label');
+      return (failed: true, state: null);
+    }
+
     // Same full DATA check as every read (v1.6.41): symbol, loaded, bar spacing.
     final view = await setChartView(cdp, tvSymbol, resolution);
     await _noteChartView(view, cdp);
     if (view.switched) await _closePopups(cdp, '$tvSymbol $resolution');
-    if (!view.ok) {
-      logger.log(
-        '$tvSymbol ($category): $label chart view switch failed (${view.error}) - '
-        'no vote this cycle.',
-        level: 'ERROR',
-      );
-      return (failed: true, state: null);
-    }
-    Future<Worm10Check> read(String what) => readWorm10Signals(
-      cdp,
-      tvSymbol,
-      worm10Script.scriptIdPart,
-      customScripts[1].scriptIdPart,
-      onDebugError: (msg) => logger.log('$tvSymbol ($category) worm10 $label $what: $msg'),
-    );
+    if (!view.ok) return fail('chart view switch failed (${view.error})');
+
+    Future<Worm10ReadResult> read(String what) =>
+        _readWorm10Sequential(cdp, category, tvSymbol, '$label $what');
     bool same(List<Worm10Event> a, List<Worm10Event> b) =>
         a.length == b.length &&
         (a.isEmpty || (a.last.kind == b.last.kind && a.last.time == b.last.time));
 
-    // Same settle rule as 1H after a switch (v1.6.66): the plot can be empty
-    // or still computing for several seconds - two reads 2 s apart must agree
-    // and not be empty. Still empty after 10 tries = no data on this timeframe.
-    var prevCheck = await read('read');
+    // Two non-empty sequential reads must agree - an empty read is never
+    // stable (v1.6.66). A failed read is never cached and never voted on.
+    final first = await read('read');
+    if (!first.ok) return fail(first.error ?? 'read failed');
+    var prevCheck = first.check!;
     var prev = deriveWorm10Events(prevCheck);
     Worm10Check? stableCheck;
     var allEmpty = prev.isEmpty;
     for (var i = 0; i < 10 && stableCheck == null; i++) {
       await Future<void>.delayed(const Duration(seconds: 2));
-      final nextCheck = await read('settle');
+      final result = await read('settle');
+      if (!result.ok) return fail(result.error ?? 'settle read failed');
+      final nextCheck = result.check!;
       final next = deriveWorm10Events(nextCheck);
       if (next.isNotEmpty) allEmpty = false;
       if (next.isNotEmpty && same(prev, next)) stableCheck = nextCheck;
@@ -3979,24 +4130,77 @@ class EngineService {
       prevCheck = nextCheck;
     }
     if (stableCheck == null && !allEmpty) {
-      logger.log(
-        '$tvSymbol ($category): worm10 $label data never stabilized - no vote this cycle.',
-        level: 'ERROR',
-      );
-      await _noteIndicatorData(false, cdp, '$tvSymbol $label');
-      return (failed: true, state: null);
+      return fail('data never stabilized');
     }
-    final until = lastClosedBarTime(period, DateTime.now());
-    var state = stableCheck == null ? null : worm10StateOfCheck(stableCheck, until);
+
+    // TradingView is the source of truth for the closed candle: its newest
+    // loaded bar START minus one full period is the newest CLOSED bar.
+    int? closedBarTimeOf(Worm10Check check) {
+      final latest = check.latestBarTime;
+      if (latest == null || latest <= 0) return null;
+      final closed = latest - period.inSeconds;
+      final nowEpoch = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+      if (closed <= 0 || latest > nowEpoch + 60 || latest < nowEpoch - period.inSeconds * 2) {
+        return null; // stale/implausible bar time - never use it as a reference
+      }
+      return closed;
+    }
+
+    var sourceCheck = stableCheck ?? prevCheck;
+    var closedBarTime = closedBarTimeOf(sourceCheck);
+    if (closedBarTime == null) {
+      return fail('no trustworthy TradingView bar time');
+    }
+    var state = stableCheck == null
+        ? null
+        : worm10StateOfCheck(stableCheck, closedBarTime);
     if (state == null && await requestMoreChartHistory(cdp)) {
-      state = worm10StateOfCheck(await read('extended-history read'), until);
+      final extended = await read('extended-history read');
+      if (!extended.ok) return fail(extended.error ?? 'extended-history read failed');
+      final extendedCheck = extended.check!;
+      final extendedClosed = closedBarTimeOf(extendedCheck);
+      if (extendedClosed == null) return fail('extended read had no bar time');
+      closedBarTime = extendedClosed;
+      state = worm10StateOfCheck(extendedCheck, closedBarTime);
     }
-    _htfCache[key] = (at: DateTime.now(), state: state);
+
+    if (state != null && hasTradeContext) {
+      final ref = HigherTimeframeReference(
+        symbol: tvSymbol,
+        resolution: resolution,
+        anchorBarTime: state.anchor.time,
+        direction: state.direction,
+        closedBarTime: closedBarTime,
+        rev: (lastGoodRef?.rev ?? 0) + 1,
+      );
+      final written = higherTimeframeReferences.recordIfNewer(ref);
+      final stored = higherTimeframeReferences.peek(tvSymbol, resolution);
+      logger.log(
+        '$tvSymbol ($category): boRef ${written ? 'refreshed' : 'unchanged'} '
+        '${stored?.wire ?? ref.wire} (TradingView closed bar $closedBarTime, '
+        '${written ? 'new snapshot' : 'last-good kept'}).',
+      );
+    } else if (state != null) {
+      logger.log(
+        '$tvSymbol ($category): boRef not refreshed (flat / no waiting order) - '
+        'last-good ${lastGoodRef?.wire ?? 'none'}.',
+      );
+    }
+
+    _htfCache[key] = (
+      at: DateTime.now(),
+      closedBarTime: closedBarTime,
+      state: state,
+    );
+    final refText = higherTimeframeReferences.peek(tvSymbol, resolution)?.wire ?? 'none';
     logger.log(
       state == null
-          ? '$tvSymbol ($category): worm10 $label - no LL/HH on closed candles (pair blocked).'
-          : '$tvSymbol ($category): worm10 $label ${state.direction == TradeDirection.long ? 'LONG' : 'SHORT'} '
-              '(from ${worm10EventKindToWire(state.anchor.kind)}@${state.anchor.time}).',
+          ? '$tvSymbol ($category): worm10 $label - no LL/HH on closed candles '
+              '(pair blocked); boRef=$refText.'
+          : '$tvSymbol ($category): worm10 $label '
+              '${state.direction == TradeDirection.long ? 'LONG' : 'SHORT'} '
+              '(from ${worm10EventKindToWire(state.anchor.kind)}@${state.anchor.time}, '
+              'closed bar $closedBarTime); boRef=$refText.',
     );
     return (failed: false, state: state);
   }
@@ -4011,6 +4215,7 @@ class EngineService {
     Signal signal, {
     String? worm10OpenKindWire,
     int? worm10OpenAt,
+    int? entryVoteScore,
   }) {
     if (worm10OpenKindWire != null && worm10OpenAt != null) {
       worm10EntrySignals.record(
@@ -4018,16 +4223,23 @@ class EngineService {
         Worm10EntrySignalSnapshot(
           kind: worm10EventKindFromWire(worm10OpenKindWire),
           barTime: worm10OpenAt,
+          entryVoteScore: entryVoteScore,
         ),
       );
-      _trace(ticket, 'open', worm10OpenKindWire, worm10OpenAt);
+      _trace(ticket, 'open', worm10OpenKindWire, worm10OpenAt,
+          note: entryVoteScore != null ? 'entry vote $entryVoteScore%' : null);
       return;
     }
     entrySignals.record(
       ticket,
-      EntrySignalSnapshot(tag: signalTagToWire(signal.tag), barTime: signal.time),
+      EntrySignalSnapshot(
+        tag: signalTagToWire(signal.tag),
+        barTime: signal.time,
+        entryVoteScore: entryVoteScore,
+      ),
     );
-    _trace(ticket, 'open', signalTagToWire(signal.tag), signal.time);
+    _trace(ticket, 'open', signalTagToWire(signal.tag), signal.time,
+        note: entryVoteScore != null ? 'entry vote $entryVoteScore%' : null);
   }
 
   /// Appends one line to [ticket]'s signal trace - see [TradeSignalTraceStore].
@@ -4050,6 +4262,7 @@ class EngineService {
     Signal signal, {
     String? worm10OpenKindWire,
     int? worm10OpenAt,
+    int? entryVoteScore,
   }) {
     final isWorm10 = worm10OpenKindWire != null && worm10OpenAt != null;
     signalTrace.rememberIntent(
@@ -4059,6 +4272,7 @@ class EngineService {
         barTime: isWorm10 ? worm10OpenAt : signal.time,
         worm10: isWorm10,
         placedAt: DateTime.now().toUtc(),
+        entryVoteScore: entryVoteScore,
       ),
     );
   }
@@ -4073,12 +4287,25 @@ class EngineService {
     if (intent.worm10) {
       worm10EntrySignals.record(
         ticket,
-        Worm10EntrySignalSnapshot(kind: worm10EventKindFromWire(intent.signal), barTime: intent.barTime),
+        Worm10EntrySignalSnapshot(
+          kind: worm10EventKindFromWire(intent.signal),
+          barTime: intent.barTime,
+          entryVoteScore: intent.entryVoteScore,
+        ),
       );
     } else {
-      entrySignals.record(ticket, EntrySignalSnapshot(tag: intent.signal, barTime: intent.barTime));
+      entrySignals.record(
+        ticket,
+        EntrySignalSnapshot(
+          tag: intent.signal,
+          barTime: intent.barTime,
+          entryVoteScore: intent.entryVoteScore,
+        ),
+      );
     }
-    _trace(ticket, 'open_late_fill', intent.signal, intent.barTime, note: 'order placed ${intent.placedAt.toIso8601String()}');
+    _trace(ticket, 'open_late_fill', intent.signal, intent.barTime,
+        note: 'order placed ${intent.placedAt.toIso8601String()}'
+            '${intent.entryVoteScore != null ? '; entry vote ${intent.entryVoteScore}%' : ''}');
     logger.log('$mt5Symbol ($category): late fill ticket=$ticket - Open recorded as ${intent.signal}@${intent.barTime}.');
   }
 
@@ -4614,6 +4841,7 @@ class EngineService {
     // required syntactically but goes unused in that case.
     String? worm10OpenKindWire,
     int? worm10OpenAt,
+    int? entryVoteScore,
   }) async {
     final mt5Symbol = mapping.mt5Symbol;
 
@@ -4903,7 +5131,10 @@ class EngineService {
       botCategories.setCategory(ticket, category);
       if (target.widenApplied) widenApplied.markWidened(ticket);
       risk.openPosition(mt5Symbol, category);
-      _recordOpenSignal(ticket, openSignal, worm10OpenKindWire: worm10OpenKindWire, worm10OpenAt: worm10OpenAt);
+      _recordOpenSignal(ticket, openSignal,
+          worm10OpenKindWire: worm10OpenKindWire,
+          worm10OpenAt: worm10OpenAt,
+          entryVoteScore: entryVoteScore);
       waitingReasons.clear(mapping.tradingViewSymbol);
       tradeVolumes.recordApplied(volKey, tryVolume);
       logger.log('$mt5Symbol ($category): opened, ticket=$ticket.');
@@ -4931,7 +5162,10 @@ class EngineService {
         botCategories.setCategory(positionTicket, category);
         if (target.widenApplied) widenApplied.markWidened(positionTicket);
         risk.openPosition(mt5Symbol, category);
-        _recordOpenSignal(positionTicket, openSignal, worm10OpenKindWire: worm10OpenKindWire, worm10OpenAt: worm10OpenAt);
+        _recordOpenSignal(positionTicket, openSignal,
+            worm10OpenKindWire: worm10OpenKindWire,
+            worm10OpenAt: worm10OpenAt,
+            entryVoteScore: entryVoteScore);
         waitingReasons.clear(mapping.tradingViewSymbol);
         tradeVolumes.recordApplied(volKey, tryVolume);
         logger.log(
@@ -4947,6 +5181,7 @@ class EngineService {
       openSignal,
       worm10OpenKindWire: worm10OpenKindWire,
       worm10OpenAt: worm10OpenAt,
+      entryVoteScore: entryVoteScore,
     );
     logger.log(
       '$mt5Symbol ($category): pending order $ticket placed but did not '
@@ -6042,6 +6277,7 @@ class EngineService {
         closeSignalType: worm10CloseKindWire ??
             (closeSignal != null ? signalTagToWire(closeSignal.tag) : null),
         closeSignalAt: worm10CloseAt ?? closeSignal?.time,
+        entryVoteScore: worm10Snapshot?.entryVoteScore ?? openSnapshot?.entryVoteScore,
         stopReason: stopReason,
         detail: detail,
         realizedProfitPercent: realizedProfitPercent,
@@ -6346,13 +6582,13 @@ class EngineService {
     // with a short settle delay until two consecutive reads agree on the
     // latest signal before trusting the data; fail loudly instead of
     // silently handing back a wrong result if it never settles.
-    Future<Worm10Check> readSignalsOnce() => readWorm10Signals(
-      cdp,
-      tvSymbol,
-      worm10Script.scriptIdPart,
-      customScripts[1].scriptIdPart,
-      onDebugError: (msg) => logger.log('BACKTEST $tvSymbol signal: $msg'),
-    );
+    Future<Worm10Check> readSignalsOnce() async {
+      final result = await _readWorm10Sequential(cdp, AutoCategory.oneHour, tvSymbol, 'BACKTEST');
+      if (!result.ok) {
+        throw StateError('BACKTEST $tvSymbol sequential read failed: ${result.error}');
+      }
+      return result.check!;
+    }
     bool sameLatestSignal(Worm10Check a, Worm10Check b) {
       final aLast = a.zigzag.signals.isEmpty ? null : a.zigzag.signals.last;
       final bLast = b.zigzag.signals.isEmpty ? null : b.zigzag.signals.last;

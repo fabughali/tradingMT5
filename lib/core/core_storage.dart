@@ -232,6 +232,10 @@ class CoreStorage {
   /// four.
   String get worm10EntrySignalFile => p.join(logsDir, 'worm10-entry-signal.json');
 
+  /// Last-good D/W boRef snapshots, keyed by `SYMBOL|RESOLUTION` - see
+  /// [HigherTimeframeReferenceStore] (2026-11-30, per the user's item 3).
+  String get higherTimeframeReferenceFile => p.join(logsDir, 'higher-timeframe-reference.json');
+
   /// Per-ticket signal trace + signals of resting orders not yet filled -
   /// see [TradeSignalTraceStore] (2026-10-25).
   String get tradeSignalTraceFile => p.join(logsDir, 'trade-signal-trace.json');

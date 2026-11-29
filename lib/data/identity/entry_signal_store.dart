@@ -22,6 +22,7 @@ class EntrySignalSnapshot {
     required this.barTime,
     this.updateTag,
     this.updateTime,
+    this.entryVoteScore,
   });
 
   final String tag;
@@ -29,11 +30,24 @@ class EntrySignalSnapshot {
   final String? updateTag;
   final int? updateTime;
 
+  /// Vote strength at open, when this snapshot was written by the Hybrid
+  /// technique. Null for older/non-hybrid entries.
+  final int? entryVoteScore;
+
   EntrySignalSnapshot withUpdate(String tag, int time) => EntrySignalSnapshot(
     tag: this.tag,
     barTime: barTime,
     updateTag: tag,
     updateTime: time,
+    entryVoteScore: entryVoteScore,
+  );
+
+  EntrySignalSnapshot withEntryVoteScore(int score) => EntrySignalSnapshot(
+    tag: tag,
+    barTime: barTime,
+    updateTag: updateTag,
+    updateTime: updateTime,
+    entryVoteScore: score,
   );
 
   Map<String, dynamic> toJson() => {
@@ -41,6 +55,7 @@ class EntrySignalSnapshot {
     'bar_time': barTime,
     if (updateTag != null) 'update_tag': updateTag,
     if (updateTime != null) 'update_time': updateTime,
+    if (entryVoteScore != null) 'entry_vote_score': entryVoteScore,
   };
 
   factory EntrySignalSnapshot.fromJson(Map<String, dynamic> json) => EntrySignalSnapshot(
@@ -48,6 +63,7 @@ class EntrySignalSnapshot {
     barTime: (json['bar_time'] as num).toInt(),
     updateTag: json['update_tag'] as String?,
     updateTime: (json['update_time'] as num?)?.toInt(),
+    entryVoteScore: (json['entry_vote_score'] as num?)?.toInt(),
   );
 }
 

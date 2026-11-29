@@ -14,6 +14,7 @@ class Worm10EntrySignalSnapshot {
     required this.barTime,
     this.updateKind,
     this.updateTime,
+    this.entryVoteScore,
   });
 
   final Worm10EventKind kind;
@@ -21,11 +22,24 @@ class Worm10EntrySignalSnapshot {
   final Worm10EventKind? updateKind;
   final int? updateTime;
 
+  /// The 1H/1D/1W vote strength this trade opened with (20/50/70/100).
+  /// Null only for tickets opened before the entry-strength lock existed.
+  final int? entryVoteScore;
+
   Worm10EntrySignalSnapshot withUpdate(Worm10EventKind kind, int time) => Worm10EntrySignalSnapshot(
     kind: this.kind,
     barTime: barTime,
     updateKind: kind,
     updateTime: time,
+    entryVoteScore: entryVoteScore,
+  );
+
+  Worm10EntrySignalSnapshot withEntryVoteScore(int score) => Worm10EntrySignalSnapshot(
+    kind: kind,
+    barTime: barTime,
+    updateKind: updateKind,
+    updateTime: updateTime,
+    entryVoteScore: score,
   );
 
   Map<String, dynamic> toJson() => {
@@ -33,6 +47,7 @@ class Worm10EntrySignalSnapshot {
     'bar_time': barTime,
     if (updateKind != null) 'update_kind': worm10EventKindToWire(updateKind!),
     if (updateTime != null) 'update_time': updateTime,
+    if (entryVoteScore != null) 'entry_vote_score': entryVoteScore,
   };
 
   factory Worm10EntrySignalSnapshot.fromJson(Map<String, dynamic> json) => Worm10EntrySignalSnapshot(
@@ -40,6 +55,7 @@ class Worm10EntrySignalSnapshot {
     barTime: (json['bar_time'] as num).toInt(),
     updateKind: json['update_kind'] != null ? worm10EventKindFromWire(json['update_kind'] as String) : null,
     updateTime: (json['update_time'] as num?)?.toInt(),
+    entryVoteScore: (json['entry_vote_score'] as num?)?.toInt(),
   );
 }
 

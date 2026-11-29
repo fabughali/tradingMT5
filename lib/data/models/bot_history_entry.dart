@@ -45,6 +45,7 @@ class BotHistoryEntry {
     this.updateSignalAt,
     this.closeSignalType,
     this.closeSignalAt,
+    this.entryVoteScore,
     this.stopReason,
     this.detail,
     this.realizedProfitPercent,
@@ -101,6 +102,10 @@ class BotHistoryEntry {
 
   final String? closeSignalType;
   final int? closeSignalAt;
+
+  /// The 1H/1D/1W vote strength this trade entered with (20/50/70/100),
+  /// under the entry-strength lock. Null for entries opened before it.
+  final int? entryVoteScore;
 
   final String? stopReason;
   final String? detail;
@@ -183,6 +188,7 @@ class BotHistoryEntry {
     if (updateSignalAt != null) 'update_signal_at': updateSignalAt,
     if (closeSignalType != null) 'close_signal_type': closeSignalType,
     if (closeSignalAt != null) 'close_signal_at': closeSignalAt,
+    if (entryVoteScore != null) 'entry_vote_score': entryVoteScore,
     if (stopReason != null) 'stop_reason': stopReason,
     if (detail != null) 'detail': detail,
     if (realizedProfitPercent != null) 'realized_profit_percent': realizedProfitPercent,
@@ -217,6 +223,7 @@ class BotHistoryEntry {
     updateSignalAt: (json['update_signal_at'] as num?)?.toInt(),
     closeSignalType: json['close_signal_type'] as String?,
     closeSignalAt: (json['close_signal_at'] as num?)?.toInt(),
+    entryVoteScore: (json['entry_vote_score'] as num?)?.toInt(),
     stopReason: json['stop_reason'] as String?,
     detail: json['detail'] as String?,
     realizedProfitPercent: (json['realized_profit_percent'] as num?)?.toDouble(),

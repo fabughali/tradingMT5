@@ -393,6 +393,18 @@ logs/
                                      tag/time) per currently-open ticket;
                                      consumed once at close time to fill
                                      BotHistoryEntry's open_signal_* fields.
+                                     Also carries the frozen
+                                     `entry_vote_score` used by the
+                                     opposite-vote strength lock (2026-11-30).
+  worm10-entry-signal.json         — Worm10EntrySignalStore: the same snapshot
+                                     for worm10 OPEN1 tickets, including the
+                                     frozen `entry_vote_score`.
+  higher-timeframe-reference.json  — HigherTimeframeReferenceStore: last-good
+                                     D/W boRef snapshots
+                                     (`SYMBOL|RES|anchor|direction|closedBar|rev`)
+                                     used in waiting reasons; refreshed only
+                                     on a newer TradingView closed bar and
+                                     only while a trade/resting order exists.
   widen-applied-bots.json          — WidenAppliedStore: tickets whose 60/40
                                      range-widen adjustment was applied at
                                      open time.
@@ -1826,6 +1838,39 @@ version from `pubspec.yaml` bundled as a plain asset, rather than via
 not a Windows limitation.
 
 ## 20. Development history and changelog
+
+- **2026-11-30 (v1.6.86+134)** — **Three approved changes shipped after a full source
+  backup** at `D:\tradingMT5_backup_src_20261130_005947`. The running v1.6.85+133 engine was
+  watched read-only until the new installer was ready; Power was then turned off by the user
+  before the silent install.
+  1. **Entry-strength lock for opposite-side closes.** The 1H/1D/1W vote score that opened a
+     ticket is frozen for that ticket's life (`entry_vote_score` in both entry-signal stores,
+     the late-fill intent and `BotHistoryEntry`). An opposite vote closes a running trade only
+     at `currentScore >= entryScore`: 100% needs 100%, 70% needs 70%+ / 100%, 50% closes on
+     any acting opposite vote. SLL, broker SL/TP and margin stop-outs are untouched; a satisfied
+     lock can still close the old side first when the margin gate blocks the replacement.
+     Legacy tickets with no stored score adopt the current vote strength once, with a log line.
+     Pure rule tests: `hybrid_vote_test.dart`; persistence tests: `entry_vote_score_test.dart`.
+  2. **Sequential TradingView reads.** Spy (`spy_9_26`) is read first, then worm
+     (`worm_10_26`), one script at a time, through `_readWorm10Sequential`. Each script is
+     snapshotted in memory against its own TradingView bar time and the two are merged only
+     when they agree on a bar (`signals_reader.dart::mergeSequentialWorm10Snapshots`). A popup
+     appearing mid-read is closed by X only and that script is re-read once; a second popup, a
+     failed read, or a bar-time mismatch skips the whole cycle and caches nothing. Every vote
+     read (initial, settle, retry, history-extend, audit recheck and backtest) uses this path.
+     Tests: `signals_sequential_test.dart`.
+  3. **D/W `boRef` follows TradingView bars, not UTC.** New persistent store
+     `higher_timeframe_reference_store.dart` writes `logs/higher-timeframe-reference.json`
+     with the wire form `SYMBOL|RESOLUTION|anchorBarTime|direction|closedBarTime|rev`. The
+     closed bar comes from TradingView's own newest loaded bar minus that timeframe's period;
+     `rev` increments only on a genuinely newer closed bar. Refresh happens only when the pair
+     has a running position or a resting app order — flat pairs keep the last-good snapshot.
+     A failed refresh keeps the last-good value and logs it; blocked-pair/Dashboard reasons
+     append `boRef ...`. Tests: `higher_timeframe_reference_store_test.dart`.
+  - Verification: `flutter analyze` has no errors (26 pre-existing info-level lints only),
+    the full suite passes 252 tests, Windows CI published both release assets, and the
+    installed `trading_mt5.exe` / `tradingmt5_engine.exe` sha256 hashes were checked against
+    the published zip before Power was turned back on.
 
 - **2026-11-28 (v1.6.85+133)** — **A resting order that would breach the 150% floor on its own is
   cancelled by the app**. Per the user: "why app still did not open more trades while margin is

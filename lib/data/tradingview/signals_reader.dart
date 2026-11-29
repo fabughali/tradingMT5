@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../models/range_result.dart';
 import '../models/signal.dart';
 import 'cdp_client.dart';
+import 'popups.dart';
 
 /// Strict, scriptIdPart-filtered reads from only the two custom scripts —
 /// ported 1:1 from lib/signals.js. Every reader here evaluates a JS
@@ -473,5 +474,470 @@ Future<Worm10Check> readWorm10Signals(
     supertrend: BuySellCheck(symbol: symbol, signals: supertrendSignals, latestBarTime: latestBarTime),
     rsiZones: rsiZones,
     latestBarTime: latestBarTime,
+  );
+}
+
+// ============================================================================
+// Sequential spy -> worm reads (2026-11-30, per the user's item 2). The two
+// scripts stay attached; only the READ is deliberately serialised. Each script
+// is read on its own, snapshotted in memory against its own TradingView bar
+// time, and the two snapshots are merged only when they agree on the bar. A
+// popup that appears between "before" and "after" a read is closed (X only)
+// and that script is read once more; a second popup, a missing script, a
+// symbol/loading mismatch, or a bar-time disagreement is a hard failure - the
+// caller skips the whole cycle and caches nothing.
+// ============================================================================
+
+class Worm10ReadResult {
+  const Worm10ReadResult({
+    this.check,
+    this.error,
+    this.spyBarTime,
+    this.wormBarTime,
+    this.reReadAfterPopup = false,
+  });
+
+  final Worm10Check? check;
+  final String? error;
+  final int? spyBarTime;
+  final int? wormBarTime;
+  final bool reReadAfterPopup;
+
+  bool get ok => error == null && check != null;
+}
+
+/// One script's in-memory view for a single TradingView bar. Kept public so
+/// the merge rule can be unit-tested without a live CDP connection.
+class SequentialScriptSnapshot {
+  const SequentialScriptSnapshot({
+    required this.barTime,
+    this.zigzagSignals = const [],
+    this.supertrendSignals = const [],
+    this.rsiZones = const [],
+  });
+
+  final int barTime;
+  final List<Signal> zigzagSignals;
+  final List<Signal> supertrendSignals;
+  final List<RsiZoneSample> rsiZones;
+}
+
+/// Merges the two snapshots only on a common TradingView bar. Never mixes a
+/// spy reading from one candle with a worm reading from another, and never
+/// carries a zone from a newer/older bar into the vote.
+({Worm10Check? check, String? error}) mergeSequentialWorm10Snapshots({
+  required String symbol,
+  required SequentialScriptSnapshot spy,
+  required SequentialScriptSnapshot worm,
+}) {
+  final snapshots = <String, Map<int, SequentialScriptSnapshot>>{
+    'spy': {spy.barTime: spy},
+    'worm': {worm.barTime: worm},
+  };
+  final commonBars = snapshots['spy']!.keys
+      .where(snapshots['worm']!.containsKey)
+      .toList()
+    ..sort();
+  if (commonBars.isEmpty) {
+    return (
+      check: null,
+      error: 'bar-time mismatch: spy@${spy.barTime} worm@${worm.barTime}',
+    );
+  }
+  final barTime = commonBars.last;
+  final spySnap = snapshots['spy']![barTime]!;
+  final wormSnap = snapshots['worm']![barTime]!;
+  return (
+    check: Worm10Check(
+      symbol: symbol,
+      zigzag: BuySellCheck(
+        symbol: symbol,
+        signals: wormSnap.zigzagSignals,
+        latestBarTime: barTime,
+      ),
+      supertrend: BuySellCheck(
+        symbol: symbol,
+        signals: wormSnap.supertrendSignals,
+        latestBarTime: barTime,
+      ),
+      rsiZones: spySnap.rsiZones.where((z) => z.time <= barTime).toList(),
+      latestBarTime: barTime,
+    ),
+    error: null,
+  );
+}
+
+const _sequentialZoneWire = <String, RsiZone>{
+  'blue': RsiZone.blue,
+  'purple': RsiZone.purple,
+  'white': RsiZone.white,
+  'green': RsiZone.green,
+  'yellow': RsiZone.yellow,
+};
+
+String _popupKey(TvPopup p) => '${p.kind}|${p.text}';
+
+List<String> _popupKeys(List<TvPopup> popups) =>
+    popups.map(_popupKey).toSet().toList()..sort();
+
+bool _newPopupAppeared(List<TvPopup> before, List<TvPopup> after) {
+  final seen = _popupKeys(before).toSet();
+  return _popupKeys(after).any((k) => !seen.contains(k));
+}
+
+Future<List<TvPopup>> _safeFindPopups(CdpClient cdp) async {
+  try {
+    return await findTvPopups(cdp);
+  } catch (_) {
+    return const [];
+  }
+}
+
+Future<SequentialScriptSnapshot> _readSpySnapshot(
+  CdpClient cdp,
+  String symbol,
+  String rsiScriptIdPart,
+) async {
+  final expr = '''(function() {
+    try {
+      var chart = window.TradingViewApi._activeChartWidgetWV.value()._chartWidget;
+      var sources = chart.model().model().dataSources();
+      var src = null;
+      for (var si = 0; si < sources.length; si++) {
+        var s = sources[si];
+        var part = "";
+        try { part = s.metaInfo().scriptIdPart || ""; } catch (e) {}
+        if (part === ${jsonEncode(rsiScriptIdPart)}) src = s;
+      }
+      if (!src) return { error: "spy_9_26 not found" };
+
+      var mainSeries = chart.model().mainSeries();
+      if (typeof mainSeries.isLoading === "function" && mainSeries.isLoading()) {
+        return { error: "main series still loading - refusing to read" };
+      }
+      var loadedInfo = typeof mainSeries.symbolInfo === "function" ? mainSeries.symbolInfo() : null;
+      function tickerBase(s) {
+        var v = String(s || "").trim().toUpperCase();
+        if (v.indexOf(":") !== -1) v = v.split(":").pop();
+        if (v.indexOf("/") !== -1) v = v.split("/")[0];
+        if (v.indexOf("_") !== -1) v = v.split("_")[0];
+        return v.replace(/USDT/g, "").replace(/\\.PERP/g, "");
+      }
+      var loadedName = loadedInfo ? (loadedInfo.name || loadedInfo.ticker || "") : "";
+      if (!loadedName || tickerBase(loadedName) !== tickerBase(${jsonEncode(symbol)})) {
+        return { error: "main series holds " + (loadedName || "nothing") + ", not " + ${jsonEncode(symbol)} + " - refusing to read" };
+      }
+
+      function colOf(plotId) {
+        var num = parseInt((String(plotId).match(/(\\d+)\$/) || [])[1], 10);
+        return num + 1;
+      }
+      function findCol(src, title) {
+        var meta = src.metaInfo();
+        var styles = meta.styles || {};
+        for (var sk in styles) {
+          var se = styles[sk];
+          if (se && se.title === title) return colOf(sk);
+        }
+        return null;
+      }
+      var blue = findCol(src, "RSI &lt;= 20% (Blue)");
+      var purple = findCol(src, "RSI 20-35% (Purple)");
+      var white = findCol(src, "RSI 35-65% (White)");
+      var green = findCol(src, "RSI 65-80% (Green)");
+      var yellow = findCol(src, "RSI &gt;= 80% (Yellow)");
+      if (blue == null || purple == null || white == null || green == null || yellow == null) {
+        return { error: "spy_9_26 RSI zone columns not found (blue=" + blue + " purple=" + purple +
+          " white=" + white + " green=" + green + " yellow=" + yellow + ")" };
+      }
+      function isActiveColorer(v) { return typeof v === "number" && !isNaN(v); }
+      function rowsOf(s) {
+        var items = (s._data && s._data._items) ? s._data._items : null;
+        var out = [];
+        if (!items) return out;
+        var total = items.length !== undefined ? items.length : Object.keys(items).length;
+        for (var r = 0; r < total; r++) {
+          var item = items[r];
+          if (!item) continue;
+          out.push(item.value || item);
+        }
+        return out;
+      }
+
+      var rows = rowsOf(src);
+      var zones = [];
+      var latest = 0;
+      for (var r = 0; r < rows.length; r++) {
+        var row = rows[r];
+        var t = row[0];
+        if (typeof t !== "number") continue;
+        if (t > latest) latest = t;
+        if (isActiveColorer(row[blue + 1])) zones.push({ time: t, zone: "blue" });
+        else if (isActiveColorer(row[purple + 1])) zones.push({ time: t, zone: "purple" });
+        else if (isActiveColorer(row[white + 1])) zones.push({ time: t, zone: "white" });
+        else if (isActiveColorer(row[green + 1])) zones.push({ time: t, zone: "green" });
+        else if (isActiveColorer(row[yellow + 1])) zones.push({ time: t, zone: "yellow" });
+      }
+      zones.sort(function (a, b) { return (a.time || 0) - (b.time || 0); });
+      return { latestBarTime: latest || null, rsiZones: zones };
+    } catch (e) {
+      return { error: String(e && e.message || e) };
+    }
+  })()''';
+  final raw = await cdp.evaluate(expr) as Map<String, dynamic>?;
+  final error = raw?['error'];
+  if (error != null) throw FormatException(error.toString());
+  final barTime = (raw?['latestBarTime'] as num?)?.toInt();
+  if (barTime == null || barTime <= 0) {
+    throw const FormatException('spy_9_26 has no bar time - refusing to snapshot');
+  }
+  final zones = ((raw?['rsiZones'] as List?) ?? const [])
+      .cast<Map<String, dynamic>>()
+      .map(
+        (m) => RsiZoneSample(
+          zone: _sequentialZoneWire[m['zone'] as String] ?? RsiZone.blue,
+          time: (m['time'] as num).toInt(),
+        ),
+      )
+      .toList();
+  return SequentialScriptSnapshot(barTime: barTime, rsiZones: zones);
+}
+
+Future<SequentialScriptSnapshot> _readWormSnapshot(
+  CdpClient cdp,
+  String symbol,
+  String wormScriptIdPart,
+) async {
+  final expr = '''(function() {
+    try {
+      var chart = window.TradingViewApi._activeChartWidgetWV.value()._chartWidget;
+      var sources = chart.model().model().dataSources();
+      var src = null;
+      for (var si = 0; si < sources.length; si++) {
+        var s = sources[si];
+        var part = "";
+        try { part = s.metaInfo().scriptIdPart || ""; } catch (e) {}
+        if (part === ${jsonEncode(wormScriptIdPart)}) src = s;
+      }
+      if (!src) return { error: "worm_10_26 not found" };
+
+      var mainSeries = chart.model().mainSeries();
+      if (typeof mainSeries.isLoading === "function" && mainSeries.isLoading()) {
+        return { error: "main series still loading - refusing to read" };
+      }
+      var loadedInfo = typeof mainSeries.symbolInfo === "function" ? mainSeries.symbolInfo() : null;
+      function tickerBase(s) {
+        var v = String(s || "").trim().toUpperCase();
+        if (v.indexOf(":") !== -1) v = v.split(":").pop();
+        if (v.indexOf("/") !== -1) v = v.split("/")[0];
+        if (v.indexOf("_") !== -1) v = v.split("_")[0];
+        return v.replace(/USDT/g, "").replace(/\\.PERP/g, "");
+      }
+      var loadedName = loadedInfo ? (loadedInfo.name || loadedInfo.ticker || "") : "";
+      if (!loadedName || tickerBase(loadedName) !== tickerBase(${jsonEncode(symbol)})) {
+        return { error: "main series holds " + (loadedName || "nothing") + ", not " + ${jsonEncode(symbol)} + " - refusing to read" };
+      }
+
+      function colOf(plotId) {
+        var num = parseInt((String(plotId).match(/(\\d+)\$/) || [])[1], 10);
+        return num + 1;
+      }
+      function findCol(src, title) {
+        var meta = src.metaInfo();
+        var styles = meta.styles || {};
+        for (var sk in styles) {
+          var se = styles[sk];
+          if (se && se.title === title) return colOf(sk);
+        }
+        return null;
+      }
+      var hh = findCol(src, "New Higher High");
+      var ll = findCol(src, "New Lower Low");
+      var zBuy = findCol(src, "BUY");
+      var zSell = findCol(src, "SELL");
+      var stBuy = findCol(src, "Buy");
+      var stSell = findCol(src, "Sell");
+      if (hh == null || ll == null || zBuy == null || zSell == null || stBuy == null || stSell == null) {
+        return { error: "worm_10_26 plot columns not found (hh=" + hh + " ll=" + ll +
+          " zBuy=" + zBuy + " zSell=" + zSell + " stBuy=" + stBuy + " stSell=" + stSell + ")" };
+      }
+      var isNum = function (v) { return typeof v === "number" && !isNaN(v) && v !== 0; };
+      function rowsOf(s) {
+        var items = (s._data && s._data._items) ? s._data._items : null;
+        var out = [];
+        if (!items) return out;
+        var total = items.length !== undefined ? items.length : Object.keys(items).length;
+        for (var r = 0; r < total; r++) {
+          var item = items[r];
+          if (!item) continue;
+          out.push(item.value || item);
+        }
+        return out;
+      }
+      var rows = rowsOf(src);
+      var sorted = [];
+      for (var r = 0; r < rows.length; r++) {
+        var row = rows[r];
+        if (typeof row[0] !== "number") continue;
+        sorted.push(row);
+      }
+      sorted.sort(function (a, b) { return a[0] - b[0]; });
+
+      var zigzag = [];
+      var supertrend = [];
+      var latest = 0;
+      var wasZBuy = false, wasZSell = false;
+      for (var r = 0; r < sorted.length; r++) {
+        var row = sorted[r];
+        var t = row[0];
+        if (t > latest) latest = t;
+        if (isNum(row[hh])) zigzag.push({ time: t, tag: "HH" });
+        if (isNum(row[ll])) zigzag.push({ time: t, tag: "LL" });
+        var zBuyNow = isNum(row[zBuy]);
+        var zSellNow = isNum(row[zSell]);
+        if (zBuyNow && !wasZBuy) zigzag.push({ time: t, tag: "BUY" });
+        if (zSellNow && !wasZSell) zigzag.push({ time: t, tag: "SELL" });
+        wasZBuy = zBuyNow; wasZSell = zSellNow;
+        if (isNum(row[stBuy])) supertrend.push({ time: t, tag: "BUY" });
+        if (isNum(row[stSell])) supertrend.push({ time: t, tag: "SELL" });
+      }
+      zigzag.sort(function (a, b) { return (a.time || 0) - (b.time || 0); });
+      supertrend.sort(function (a, b) { return (a.time || 0) - (b.time || 0); });
+      return { latestBarTime: latest || null, zigzagSignals: zigzag, supertrendSignals: supertrend };
+    } catch (e) {
+      return { error: String(e && e.message || e) };
+    }
+  })()''';
+  final raw = await cdp.evaluate(expr) as Map<String, dynamic>?;
+  final error = raw?['error'];
+  if (error != null) throw FormatException(error.toString());
+  final barTime = (raw?['latestBarTime'] as num?)?.toInt();
+  if (barTime == null || barTime <= 0) {
+    throw const FormatException('worm_10_26 has no bar time - refusing to snapshot');
+  }
+  final zigzag = ((raw?['zigzagSignals'] as List?) ?? const [])
+      .cast<Map<String, dynamic>>()
+      .map(Signal.fromJson)
+      .toList();
+  final supertrend = ((raw?['supertrendSignals'] as List?) ?? const [])
+      .cast<Map<String, dynamic>>()
+      .map(Signal.fromJson)
+      .toList();
+  return SequentialScriptSnapshot(
+    barTime: barTime,
+    zigzagSignals: zigzag,
+    supertrendSignals: supertrend,
+  );
+}
+
+Future<({SequentialScriptSnapshot? snapshot, String? error, bool reRead})> _readStageWithPopupRetry(
+  CdpClient cdp, {
+  required String stage,
+  required Future<SequentialScriptSnapshot> Function() read,
+  void Function(String message)? onDebugError,
+  void Function(String stage, List<TvPopup> popups)? onPopup,
+}) async {
+  final before = await _safeFindPopups(cdp);
+  try {
+    var snapshot = await read();
+    var after = await _safeFindPopups(cdp);
+    if (!_newPopupAppeared(before, after)) {
+      return (snapshot: snapshot, error: null, reRead: false);
+    }
+
+    final seen = _popupKeys(before).toSet();
+    final appeared = after.where((p) => !seen.contains(_popupKey(p))).toList();
+    onPopup?.call(stage, appeared);
+    await closeTvPopups(
+      cdp,
+      log: (m, level) => onDebugError?.call('popup re-read [$stage]: $m'),
+    );
+    // Compare against the post-close state, not the original "before": the
+    // same popup can return and must still fail after the one allowed re-read.
+    final afterClose = await _safeFindPopups(cdp);
+    if (afterClose.isNotEmpty) {
+      return (
+        snapshot: null,
+        error: '$stage: popup still present after one close - skipping cycle',
+        reRead: true,
+      );
+    }
+    snapshot = await read();
+    after = await _safeFindPopups(cdp);
+    if (after.isNotEmpty) {
+      return (
+        snapshot: null,
+        error: '$stage: popup appeared again after one re-read - skipping cycle',
+        reRead: true,
+      );
+    }
+    return (snapshot: snapshot, error: null, reRead: true);
+  } catch (e) {
+    return (snapshot: null, error: '$stage: $e', reRead: false);
+  }
+}
+
+/// Spy first, then worm. See the section comment above for the failure rules.
+Future<Worm10ReadResult> readWorm10SignalsSequential(
+  CdpClient cdp,
+  String symbol,
+  String worm10ScriptIdPart,
+  String rsiScriptIdPart, {
+  void Function(String message)? onDebugError,
+  void Function(String stage, List<TvPopup> popups)? onPopup,
+}) async {
+  final spy = await _readStageWithPopupRetry(
+    cdp,
+    stage: 'spy',
+    read: () => _readSpySnapshot(cdp, symbol, rsiScriptIdPart),
+    onDebugError: onDebugError,
+    onPopup: onPopup,
+  );
+  if (spy.error != null || spy.snapshot == null) {
+    onDebugError?.call(spy.error ?? 'spy: no snapshot');
+    return Worm10ReadResult(
+      error: spy.error ?? 'spy: no snapshot',
+      spyBarTime: spy.snapshot?.barTime,
+      reReadAfterPopup: spy.reRead,
+    );
+  }
+
+  final worm = await _readStageWithPopupRetry(
+    cdp,
+    stage: 'worm',
+    read: () => _readWormSnapshot(cdp, symbol, worm10ScriptIdPart),
+    onDebugError: onDebugError,
+    onPopup: onPopup,
+  );
+  if (worm.error != null || worm.snapshot == null) {
+    onDebugError?.call(worm.error ?? 'worm: no snapshot');
+    return Worm10ReadResult(
+      error: worm.error ?? 'worm: no snapshot',
+      spyBarTime: spy.snapshot!.barTime,
+      wormBarTime: worm.snapshot?.barTime,
+      reReadAfterPopup: spy.reRead || worm.reRead,
+    );
+  }
+
+  final merged = mergeSequentialWorm10Snapshots(
+    symbol: symbol,
+    spy: spy.snapshot!,
+    worm: worm.snapshot!,
+  );
+  final mergeError = merged.error;
+  if (mergeError != null) {
+    onDebugError?.call(mergeError);
+    return Worm10ReadResult(
+      error: mergeError,
+      spyBarTime: spy.snapshot!.barTime,
+      wormBarTime: worm.snapshot!.barTime,
+      reReadAfterPopup: spy.reRead || worm.reRead,
+    );
+  }
+  return Worm10ReadResult(
+    check: merged.check,
+    spyBarTime: spy.snapshot!.barTime,
+    wormBarTime: worm.snapshot!.barTime,
+    reReadAfterPopup: spy.reRead || worm.reRead,
   );
 }
