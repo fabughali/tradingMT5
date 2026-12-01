@@ -1839,6 +1839,14 @@ not a Windows limitation.
 
 ## 20. Development history and changelog
 
+- **2026-12-01 (v1.6.88+136)** — **1H/1D/1W vote record on Dashboard cards.** Per the user
+  asking why the card had no per-timeframe record: the engine now writes a latest-vote snapshot
+  per symbol to `logs/vote-state.json` on every vote evaluation (`VoteStateStore`), and the GUI
+  reads it into every `AutoTradeRow`. Running, resting and waiting cards all show a compact
+  `1H ... / 1D ... / 1W ...` record plus score/verdict; D/W last-good `boRef` wires are carried
+  alongside the vote. Trading logic is unchanged — this is display/persistence only, general for
+  every pair. Tests: `vote_state_store_test.dart`, `auto_trades_cards_test.dart`.
+
 - **2026-11-30 (v1.6.87+135)** — **Sequential-read not-ready fix after the v1.6.86 live
   watch.** The first live sweep on v1.6.86 logged `worm_10_26 has no bar time - refusing to
   snapshot` on nearly every pair: after a chart switch the worm data window is briefly empty,

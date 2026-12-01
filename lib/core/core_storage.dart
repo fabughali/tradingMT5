@@ -236,6 +236,11 @@ class CoreStorage {
   /// [HigherTimeframeReferenceStore] (2026-11-30, per the user's item 3).
   String get higherTimeframeReferenceFile => p.join(logsDir, 'higher-timeframe-reference.json');
 
+  /// Latest 1H/1D/1W vote record per symbol - see [VoteStateStore].
+  /// Written by the engine on every vote evaluation so the GUI can show a
+  /// stable per-timeframe record on cards, not only when waitingReason is set.
+  String get voteStateFile => p.join(logsDir, 'vote-state.json');
+
   /// Per-ticket signal trace + signals of resting orders not yet filled -
   /// see [TradeSignalTraceStore] (2026-10-25).
   String get tradeSignalTraceFile => p.join(logsDir, 'trade-signal-trace.json');

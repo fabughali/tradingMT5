@@ -30,7 +30,17 @@ AutoTradeRow _running(String sym, double profit, {int ticket = 1}) => AutoTradeR
   volumeMax: 100,
 );
 
-AutoTradeRow _waiting(String sym, AutoTradeStatus status, {String? reason, bool paused = false}) => AutoTradeRow(
+AutoTradeRow _waiting(
+  String sym,
+  AutoTradeStatus status, {
+  String? reason,
+  bool paused = false,
+  String? vote1h,
+  String? vote1d,
+  String? vote1w,
+  int? voteScore,
+  String? voteAct,
+}) => AutoTradeRow(
   tvSymbol: '${sym}USDT',
   mt5Symbol: '$sym.lv',
   status: status,
@@ -41,6 +51,12 @@ AutoTradeRow _waiting(String sym, AutoTradeStatus status, {String? reason, bool 
   price: status == AutoTradeStatus.waitingPending ? 0.00512 : null,
   ticket: status == AutoTradeStatus.waitingPending ? 1662352578 : null,
   waitingReason: reason,
+  vote1h: vote1h,
+  vote1d: vote1d,
+  vote1w: vote1w,
+  voteScore: voteScore,
+  voteThreshold: voteScore == null ? null : 50,
+  voteAct: voteAct,
   desiredVolume: 40,
   sendVolume: 200,
   sendWhy: '30% at 197% margin, min = last fill 200',
@@ -204,5 +220,26 @@ void main() {
     await tester.pump();
     expect(changes, [0.41, 0.42]);
     expect(find.text('0.42'), findsOneWidget);
+  });
+
+  testWidgets('cards show the 1H/1D/1W vote record', (tester) async {
+    tester.view.physicalSize = const Size(1000, 3000);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(_host([
+      _waiting(
+        'ADAUSD',
+        AutoTradeStatus.waitingNoSignal,
+        vote1h: 'LONG',
+        vote1d: 'SHORT',
+        vote1w: 'LONG',
+        voteScore: 70,
+        voteAct: 'LONG',
+      ),
+    ]));
+    expect(find.text('1H LONG'), findsOneWidget);
+    expect(find.text('1D SHORT'), findsOneWidget);
+    expect(find.text('1W LONG'), findsOneWidget);
+    expect(find.textContaining('70%'), findsOneWidget);
   });
 }

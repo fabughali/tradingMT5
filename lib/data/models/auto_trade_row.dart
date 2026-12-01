@@ -43,6 +43,17 @@ class AutoTradeRow {
     this.updateAt,
     this.waitingReason,
     this.lastCheckedAt,
+    this.vote1h,
+    this.vote1d,
+    this.vote1w,
+    this.voteScore,
+    this.voteThreshold,
+    this.voteBlocked,
+    this.voteAct,
+    this.voteText,
+    this.voteAt,
+    this.voteBoRefD,
+    this.voteBoRefW,
     this.closeATag,
     this.closeAAt,
     this.closeBEta,
@@ -187,6 +198,20 @@ class AutoTradeRow {
   /// cooldown) — feeds the table's "Check" column, which only shows a mark
   /// when this falls within the current UTC hour AND [status] is running.
   final DateTime? lastCheckedAt;
+
+  /// Latest 1H/1D/1W vote record (engine-written), shown on cards so the
+  /// operator can see timeframe readings without digging through logs.
+  final String? vote1h;
+  final String? vote1d;
+  final String? vote1w;
+  final int? voteScore;
+  final int? voteThreshold;
+  final bool? voteBlocked;
+  final String? voteAct;
+  final String? voteText;
+  final DateTime? voteAt;
+  final String? voteBoRefD;
+  final String? voteBoRefW;
 
   /// "Close A"/"Close B" (2026-09-30, per the user) - the live view of the
   /// "survive one extra candle" confirmation rule (`pending-signals.json`),

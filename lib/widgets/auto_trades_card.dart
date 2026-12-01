@@ -874,6 +874,8 @@ class _AutoTradesCardState extends State<AutoTradesCard> {
               ),
             ],
           ),
+          const SizedBox(height: 4),
+          _voteRecord(row, scheme),
           const SizedBox(height: 10),
           InkWell(
             borderRadius: BorderRadius.circular(8),
@@ -1193,6 +1195,40 @@ class _AutoTradesCardState extends State<AutoTradesCard> {
     );
   }
 
+  Widget _voteRecord(AutoTradeRow row, ColorScheme scheme) {
+    if (row.vote1h == null && row.vote1d == null && row.vote1w == null) {
+      return Text('1H �?"  1D �?"  1W �?"', style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant));
+    }
+    Color dirColor(String? d) => switch (d) {
+      'LONG' => Colors.green.shade700,
+      'SHORT' => Colors.red.shade700,
+      _ => scheme.onSurfaceVariant,
+    };
+    Widget chip(String label, String? d) => Text(
+      '$label ${d ?? '�?"'}',
+      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: dirColor(d)),
+    );
+    final score = row.voteScore;
+    final threshold = row.voteThreshold ?? 50;
+    final blocked = row.voteBlocked == true;
+    final act = row.voteAct;
+    final scoreText = score == null
+        ? ''
+        : '  $score%${blocked ? ' blocked' : (act != null && act != 'none' ? ' act' : ' < $threshold%')}';
+    return Wrap(
+      spacing: 8,
+      runSpacing: 2,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        chip('1H', row.vote1h),
+        chip('1D', row.vote1d),
+        chip('1W', row.vote1w),
+        if (scoreText.isNotEmpty)
+          Text(scoreText, style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant)),
+      ],
+    );
+  }
+
   /// One waiting (unfilled) pair (2026-10-25, per the user's card design).
   /// Yellow when its order is resting in MT5, neutral otherwise. Same fixed
   /// height on every waiting card (2026-10-18 rule); the "why" box scrolls.
@@ -1227,7 +1263,7 @@ class _AutoTradesCardState extends State<AutoTradesCard> {
     final signalTime = row.startTag != null ? _fmtTvTime(row.startAt) : '';
     return _CardShell(
       paused: row.isPaused,
-      height: 300,
+      height: 340,
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
       decoration: _cardDecoration(scheme, tint),
       child: Column(
@@ -1285,6 +1321,8 @@ class _AutoTradesCardState extends State<AutoTradesCard> {
               child: SingleChildScrollView(child: Text(why, style: const TextStyle(fontSize: 12))),
             ),
           ),
+          const SizedBox(height: 4),
+          _voteRecord(row, scheme),
           const SizedBox(height: 6),
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,

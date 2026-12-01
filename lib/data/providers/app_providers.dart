@@ -384,6 +384,8 @@ final autoTradesProvider = StreamProvider.autoDispose<List<AutoTradeRow>>((
           storage.readJsonObject(storage.worm10EntrySignalFile) ?? const {};
       final waitingReasonsRaw =
           storage.readJsonObject(storage.waitingReasonsFile) ?? const {};
+      final voteStateRaw =
+          storage.readJsonObject(storage.voteStateFile) ?? const {};
       final lastCheckedRaw =
           storage.readJsonObject(storage.lastCheckedFile) ?? const {};
       final pendingSignalsRaw =
@@ -502,6 +504,11 @@ final autoTradesProvider = StreamProvider.autoDispose<List<AutoTradeRow>>((
                 volumeMin: volumeMinForRow,
                 volumeStep: volumeStepForRow,
               );
+        final voteEntry = voteStateRaw[tvSymbol] as Map<String, dynamic>?;
+        String? voteStr(String k) => voteEntry?[k] as String?;
+        int? voteInt(String k) => (voteEntry?[k] as num?)?.toInt();
+        bool? voteBool(String k) => voteEntry?[k] as bool?;
+        DateTime? voteAtDt() => DateTime.tryParse(voteEntry?['at'] as String? ?? '');
         // Multiple positions can now share one symbol (the Multiplier
         // column's copy trades) - one row per position, all carrying the
         // SAME [copyCount] so the Dashboard can group/color them together.
@@ -694,6 +701,17 @@ final autoTradesProvider = StreamProvider.autoDispose<List<AutoTradeRow>>((
               closeATag: worm10DisplayLabelOrRaw(closeATag),
               closeAAt: closeAAt,
               closeBEta: closeBEta,
+              vote1h: voteStr('h1'),
+              vote1d: voteStr('d1'),
+              vote1w: voteStr('w1'),
+              voteScore: voteInt('score'),
+              voteThreshold: voteInt('threshold'),
+              voteBlocked: voteBool('blocked'),
+              voteAct: voteStr('act'),
+              voteText: voteStr('text'),
+              voteAt: voteAtDt(),
+              voteBoRefD: voteStr('boRefD'),
+              voteBoRefW: voteStr('boRefW'),
               desiredVolume: desiredVolume,
               currentVolume: positionVolume,
               volumeMin: volumeMinForRow,
@@ -723,6 +741,17 @@ final autoTradesProvider = StreamProvider.autoDispose<List<AutoTradeRow>>((
               isLastTagged: isLastTagged,
               isIgnited: ignitedBases.contains(tvSymbol),
               isFavorite: favoriteBases.contains(tvSymbol),
+              vote1h: voteStr('h1'),
+              vote1d: voteStr('d1'),
+              vote1w: voteStr('w1'),
+              voteScore: voteInt('score'),
+              voteThreshold: voteInt('threshold'),
+              voteBlocked: voteBool('blocked'),
+              voteAct: voteStr('act'),
+              voteText: voteStr('text'),
+              voteAt: voteAtDt(),
+              voteBoRefD: voteStr('boRefD'),
+              voteBoRefW: voteStr('boRefW'),
               desiredVolume: desiredVolume,
               currentVolume: tradeVolumes.lastApplied(volKey),
               volumeMin: volumeMinForRow,
@@ -766,6 +795,17 @@ final autoTradesProvider = StreamProvider.autoDispose<List<AutoTradeRow>>((
               isIgnited: ignitedBases.contains(tvSymbol),
               isFavorite: favoriteBases.contains(tvSymbol),
               waitingReason: reasonEntry?['reason'] as String?,
+              vote1h: voteStr('h1'),
+              vote1d: voteStr('d1'),
+              vote1w: voteStr('w1'),
+              voteScore: voteInt('score'),
+              voteThreshold: voteInt('threshold'),
+              voteBlocked: voteBool('blocked'),
+              voteAct: voteStr('act'),
+              voteText: voteStr('text'),
+              voteAt: voteAtDt(),
+              voteBoRefD: voteStr('boRefD'),
+              voteBoRefW: voteStr('boRefW'),
               desiredVolume: desiredVolume,
               currentVolume: tradeVolumes.lastApplied(volKey),
               volumeMin: volumeMinForRow,

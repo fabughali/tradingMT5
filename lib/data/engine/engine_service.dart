@@ -11,6 +11,7 @@ import '../identity/bot_category_store.dart';
 import '../identity/entry_signal_store.dart';
 import '../identity/first_open_store.dart';
 import '../identity/higher_timeframe_reference_store.dart';
+import '../identity/vote_state_store.dart';
 import '../identity/last_checked_store.dart';
 import '../identity/last_tag_store.dart';
 import '../identity/new_pair_wait_store.dart';
@@ -152,6 +153,7 @@ class EngineService {
     ignitedPairs = IgnitedPairStore(storage);
     favoritePairs = FavoritePairStore(storage);
     waitingReasons = WaitingReasonStore(storage);
+    voteState = VoteStateStore(storage);
     lastCheckedStore = LastCheckedStore(storage);
     pendingSignals = PendingSignalStore(storage);
     tradeVolumes = TradeVolumeStore(storage);
@@ -252,6 +254,7 @@ class EngineService {
   late final BacktestRequestStore backtestRequests;
   late final BacktestResultStore backtestResults;
   late final WaitingReasonStore waitingReasons;
+  late final VoteStateStore voteState;
   late final LastCheckedStore lastCheckedStore;
   late final PendingSignalStore pendingSignals;
   late final TradeVolumeStore tradeVolumes;
@@ -4042,12 +4045,14 @@ class EngineService {
 
   /// Last-good boRef text for the Dashboard's waiting reason (2026-11-30).
   String _boRefSuffix(String tvSymbol) {
-    final refs = <String>[
-      for (final r in const ['D', 'W'])
-        higherTimeframeReferences.peek(tvSymbol, r)?.wire ?? '',
-    ].where((s) => s.isNotEmpty).toList();
+    final refs = _boRefWires(tvSymbol);
     return refs.isEmpty ? '' : ' | boRef ${refs.join(' ')}';
   }
+
+  List<String> _boRefWires(String tvSymbol) => <String>[
+        for (final r in const ['D', 'W'])
+          higherTimeframeReferences.peek(tvSymbol, r)?.wire ?? '',
+      ].where((s) => s.isNotEmpty).toList();
 
   /// Last vote text logged per pair - a vote is logged when it changes (and
   /// on every immediate check), not on every cycle.
@@ -4065,15 +4070,31 @@ class EngineService {
       logger.log('$tvSymbol ($category): HYBRID VOTE $text');
     }
     _lastVoteText[tvSymbol] = text;
+    final boRefs = _boRefWires(tvSymbol);
+    voteState.record(tvSymbol, {
+      'h1': _dirWire(vote.h1),
+      'd1': _dirWire(vote.d1),
+      'w1': _dirWire(vote.w1),
+      'score': vote.score,
+      'threshold': HybridVote.threshold,
+      'blocked': vote.blocked,
+      'act': _dirWire(vote.actDirection),
+      'text': text,
+      'boRefD': higherTimeframeReferences.peek(tvSymbol, 'D')?.wire,
+      'boRefW': higherTimeframeReferences.peek(tvSymbol, 'W')?.wire,
+      'boRefs': boRefs,
+    });
     // A waiting pair shows why it is not opening (Dashboard reason).
     if (existing == null && vote.actDirection == null) {
-      final reason = 'Hybrid vote: $text${_boRefSuffix(tvSymbol)}';
+      final reason = 'Hybrid vote: $text${boRefs.isEmpty ? '' : ' | boRef ${boRefs.join(' ')}'}';
       if (waitingReasons.reasonFor(tvSymbol) != reason) waitingReasons.record(tvSymbol, reason);
     } else if (waitingReasons.reasonFor(tvSymbol)?.startsWith('Hybrid vote:') ?? false) {
       // The vote now acts - a stale "below 50%" text must not stay shown.
       waitingReasons.clear(tvSymbol);
     }
   }
+
+  static String _dirWire(TradeDirection? d) => d == null ? 'none' : (d == TradeDirection.long ? 'LONG' : 'SHORT');
 
   /// 1D / 1W readings for the vote, per pair, kept for [_htfCacheTtl] so a
   /// sweep does not switch every pair through two more timeframes on every
