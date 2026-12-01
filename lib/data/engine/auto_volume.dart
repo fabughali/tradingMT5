@@ -8,6 +8,12 @@ import 'volume_step.dart';
 /// watch history and understand what pairs has best gain and then apply max
 /// volume" / "dollars are more important to me than percentage").
 ///
+/// 2026-12-01, v1.6.89 - priority allocation (the approved update): the
+/// margin room is no longer shared proportionally. The best pairs (30-day
+/// dollar result) get the open slots first, the room left is split evenly
+/// between the pairs that can actually afford the broker minimum, and the
+/// whole pool is capped well above the 150% hard floor.
+///
 /// Pure helpers only - the engine supplies the live account and history.
 
 /// One pair's 30-day closed result, in dollars (profit + swaps + commission).
@@ -54,6 +60,46 @@ Map<String, double> autoPairWeights(Map<String, PairHistory> history) {
 double autoMarginRate({required double margin, required double exposureNotional, double minRate = 0.07}) =>
     exposureNotional > 0 && margin > 0 ? max(margin / exposureNotional, minRate) : minRate;
 
+// ---------------------------------------------------------------------------
+// Approved allocation limits (2026-12-01)
+// ---------------------------------------------------------------------------
+
+/// At most this many AUTO pairs may be open or resting at once. Further
+/// auto pairs wait even if margin would allow them.
+const int autoMaxConcurrent = 5;
+
+/// Room above the soft floor that the auto pairs may use together. The
+/// remaining 15% is the buffer that keeps the account clear of the floor.
+const double autoPoolCap = 0.85;
+
+/// No single pair may take more than this share of the auto pool, so one
+/// high-priority pair can never eat the whole allowance on its own.
+const double autoPerPairCap = 0.65;
+
+/// Soft target band. Allocation is sized from the room above 155% (the
+/// lower edge of 155-160%), while [RiskGate.marginGateThresholdPct] (150%)
+/// stays the hard floor every order still has to pass.
+const double autoSoftFloorPct = 155;
+
+/// Haircut so a size computed to land exactly on a limit still passes the
+/// strictly-above checks downstream.
+const double autoSafety = 0.99;
+
+/// Margin room above [softFloorPct] after the resting orders' margin and the
+/// margin set aside for waiting fixed pairs.
+double autoRoom({
+  required double equity,
+  required double margin,
+  required double exposureNotional,
+  required double restingNotional,
+  required double reservedMargin,
+  double softFloorPct = autoSoftFloorPct,
+  double safety = autoSafety,
+}) {
+  final rate = autoMarginRate(margin: margin, exposureNotional: exposureNotional);
+  return (equity / (softFloorPct / 100) - margin - restingNotional * rate - reservedMargin) * safety;
+}
+
 /// A fixed-volume pair that is waiting to open: its card volume's notional.
 class FixedNeed {
   const FixedNeed(this.key, this.notional);
@@ -77,68 +123,134 @@ double reserveForFixed({required double room, required double rate, required Lis
   return reserved;
 }
 
-/// Result of [autoVolumeFor]: the size to send, and a short why for logs/GUI.
+/// Result of the allocator: the size to send, and a short why for logs/GUI.
 class AutoVolume {
   const AutoVolume(this.volume, this.why, {required this.fits});
   final double volume;
   final String why;
 
-  /// False when even [volumeMin] does not fit the share - the margin floor
-  /// will then make the pair wait.
+  /// False when the pair must wait: not in the top slots, no room above the
+  /// soft floor, or its share cannot reach [volumeMin].
   final bool fits;
 }
 
-/// Biggest volume for one auto pair that keeps the margin level at or above
-/// [floorPct] once every waiting auto pair gets its share:
+/// One auto pair waiting to open, as the allocator sees it.
+class AutoCandidate {
+  const AutoCandidate({
+    required this.key,
+    required this.priority,
+    required this.weight,
+    required this.perLot,
+    required this.volumeMin,
+    required this.volumeMax,
+    required this.volumeStep,
+  });
+
+  /// Identity used in the returned map (the MT5 symbol, upper-cased).
+  final String key;
+
+  /// Ranking value: the pair's 30-day dollar result. Larger is better.
+  final double priority;
+
+  /// The 30-day weight (2/1/0.5) - tie-break only, and shown in logs.
+  final double weight;
+
+  /// Margin dollars one whole lot needs right now.
+  final double perLot;
+
+  final double volumeMin;
+  final double volumeMax;
+  final double volumeStep;
+}
+
+/// Priority allocator (2026-12-01). Returns a size for every candidate that
+/// got a slot; the rest come back `fits: false` with the reason.
 ///
-/// room   = equity / (floorPct/100) - margin - resting orders' margin
-///          - margin set aside for waiting fixed pairs
-/// share  = room * weight / (sum of the waiting auto pairs' weights)
-/// volume = share / (rate * contractSize * price), floored to the broker's
-///          grid, kept within [volumeMin, volumeMax].
-///
-/// [safety] trims the room a hair so a size computed to land exactly on the
-/// floor still passes the floor check (which needs strictly above).
-AutoVolume autoVolumeFor({
-  required double equity,
-  required double margin,
-  required double exposureNotional,
-  required double restingNotional,
-  required double reservedMargin,
-  required double weight,
-  required double totalWeight,
-  required double price,
-  required double contractSize,
-  required double volumeMin,
-  required double volumeMax,
-  required double volumeStep,
-  double floorPct = 150,
-  double safety = 0.99,
+/// 1. Order by 30-day dollars ([AutoCandidate.priority]) - best first,
+///    [AutoCandidate.weight] then key as deterministic tie-breaks.
+/// 2. At most [freeSlots] pairs can open ([autoMaxConcurrent] minus the AUTO
+///    pairs already open/resting). Pairs below the cut wait.
+/// 3. Pool = [room] x [autoPoolCap] (the 15% buffer stays unused).
+/// 4. Take the largest prefix of the ordered pairs that can ALL afford an
+///    equal share of the pool, each share capped at [autoPerPairCap] of the
+///    pool. Priority decides who is included; equal shares maximise how many
+///    of them actually open.
+/// 5. Volume = share / [AutoCandidate.perLot], snapped DOWN to the broker
+///    grid and capped at volumeMax. A pair whose share cannot reach
+///    volumeMin is left out and the share is re-split among the rest.
+Map<String, AutoVolume> allocateAutoVolumes({
+  required double room,
+  required int freeSlots,
+  required List<AutoCandidate> candidates,
+  double poolCap = autoPoolCap,
+  double perPairCap = autoPerPairCap,
 }) {
-  final rate = autoMarginRate(margin: margin, exposureNotional: exposureNotional);
-  final room = (equity / (floorPct / 100) - margin - restingNotional * rate - reservedMargin) * safety;
-  final perLot = rate * contractSize * price;
+  final out = <String, AutoVolume>{};
   String f(double v) => v.toStringAsFixed(2);
-  if (room <= 0 || perLot <= 0 || totalWeight <= 0) {
-    return AutoVolume(volumeMin, 'no margin room above ${floorPct.toStringAsFixed(0)}% (room \$${f(room)})',
-        fits: false);
+  if (candidates.isEmpty) return out;
+
+  final ordered = [...candidates]..sort((a, b) {
+      final p = b.priority.compareTo(a.priority);
+      if (p != 0) return p;
+      final w = b.weight.compareTo(a.weight);
+      if (w != 0) return w;
+      return a.key.compareTo(b.key);
+    });
+
+  final slots = freeSlots < 0 ? 0 : min(freeSlots, ordered.length);
+  final pool = max(0.0, room) * poolCap;
+  var chosen = <AutoCandidate>[];
+
+  if (slots > 0 && pool > 0) {
+    // Largest prefix that everyone in it can afford at an equal share.
+    for (var k = slots; k >= 1; k--) {
+      final prefix = ordered.take(k).toList();
+      final share = min(pool / k, pool * perPairCap);
+      final allFit = prefix.every((c) {
+        if (c.perLot <= 0) return false;
+        final raw = share / c.perLot;
+        final capped = c.volumeMax > 0 ? min(raw, c.volumeMax) : raw;
+        return capped + 1e-9 >= c.volumeMin;
+      });
+      if (allFit) {
+        chosen = prefix;
+        break;
+      }
+    }
   }
-  final share = room * weight / totalWeight;
-  final raw = share / perLot;
-  if (raw < volumeMin) {
-    return AutoVolume(
-      volumeMin,
-      'share \$${f(share)} of room \$${f(room)} is below the minimum (needs \$${f(volumeMin * perLot)})',
+
+  if (chosen.isEmpty) {
+    for (final c in ordered) {
+      final why = slots <= 0
+          ? 'waiting: $autoMaxConcurrent auto trades already open/resting'
+          : pool <= 0
+              ? 'no margin room above the ${autoSoftFloorPct.toStringAsFixed(0)}% soft floor'
+              : 'waiting: its share cannot reach the broker minimum';
+      out[c.key] = AutoVolume(c.volumeMin, why, fits: false);
+    }
+    return out;
+  }
+
+  final share = min(pool / chosen.length, pool * perPairCap);
+  for (final c in chosen) {
+    final raw = share / c.perLot;
+    var volume = snapVolumeToStep(raw, volumeMin: c.volumeMin, volumeStep: c.volumeStep);
+    if (c.volumeMax > 0 && volume > c.volumeMax) {
+      volume = snapVolumeToStep(c.volumeMax, volumeMin: c.volumeMin, volumeStep: c.volumeStep);
+    }
+    out[c.key] = AutoVolume(
+      volume,
+      'top ${chosen.length} of ${ordered.length} by 30d \$${f(c.priority)}: '
+          'share \$${f(share)} of pool \$${f(pool)} (x${c.weight.toStringAsFixed(1)})',
+      fits: true,
+    );
+  }
+  for (final c in ordered.skip(chosen.length)) {
+    out[c.key] = AutoVolume(
+      c.volumeMin,
+      'waiting: lower 30-day priority than the ${chosen.length} pair(s) the room covers',
       fits: false,
     );
   }
-  var volume = snapVolumeToStep(raw, volumeMin: volumeMin, volumeStep: volumeStep);
-  if (volumeMax > 0 && volume > volumeMax) {
-    volume = snapVolumeToStep(volumeMax, volumeMin: volumeMin, volumeStep: volumeStep);
-  }
-  return AutoVolume(
-    volume,
-    'x${weight.toStringAsFixed(1)} share \$${f(share)} of room \$${f(room)}',
-    fits: true,
-  );
+  return out;
 }

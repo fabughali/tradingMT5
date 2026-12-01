@@ -1007,6 +1007,51 @@ Re-adding a previously-retired pair via "Start Auto Trade" resets this state
 entirely (`EngineControlRepository.resetDesiredVolume`) so it starts clean
 at the broker minimum, exactly like a never-traded pair.
 
+### 12.1 Auto volume: priority allocation (2026-12-01, v1.6.89)
+
+The Dashboard per-pair **Auto** checkbox (`TradeVolumeStore`, key
+`<category>|<symbol>`) replaces the card volume with a size the engine
+computes at open time (`auto_volume.dart::allocateAutoVolumes`). Fixed pairs
+keep their exact card volume; ignited pairs keep it too and skip the margin
+rules as before. The allocator is pure and unit-tested; the engine only
+supplies the live account, history and symbol specs.
+
+- **Priority first.** Every AUTO pair waiting to open (auto-managed, not
+  paused/retired/Last, nothing open or resting on its symbol) is ranked by
+  its 30-day closed DOLLAR result (profit + swaps + commission), highest
+  first; the 2/1/0.5 history weight is a tie-break. The best pairs get the
+  open slots. Pairs with thin history rank at `$0` rather than being
+  excluded.
+- **Hard floor 150%, soft target 155-160%.** Allocation is sized from the
+  room above 155% (`equity / 1.55 - margin - resting orders' margin - fixed
+  pairs' reserved margin`), so a normal allocation never lands in the
+  150-155% band. `RiskGate.marginGateThresholdPct` (150%) remains the hard
+  floor every order still passes in `_marginFloorBlockReason`.
+- **85% all-auto cap, 15% buffer.** AUTO pairs together may use at most 85%
+  of that room; the remaining 15% is deliberately left unused.
+- **65% per-pair cap.** No single pair gets more than 65% of the 85% pool,
+  so one high-priority pair can never take the whole allowance.
+- **Max 5 concurrent.** AUTO pairs already open or resting hold a slot; at
+  most 5 AUTO trades run at once. Further pairs wait and say why.
+- **Equal shares, maximised pair count.** Within the chosen priority prefix
+  the pool is split evenly, and the largest such prefix where every pair
+  can afford the broker minimum receives a size. A pair whose share cannot
+  reach `volume_min` is left out and the share re-split among the rest -
+  this opens the most pairs the room allows while still preferring the best.
+  Volume is `share / (margin rate x contract size x price)`, snapped DOWN
+  to the broker grid and capped at `volume_max`.
+- **Auto blocks like the floor.** If the allocator says `fits: false` (no
+  slot, no room above the soft floor, or share below the minimum), the
+  engine now returns `waiting` from `_openPosition` instead of sending a
+  min-lot order the 150% check might let through. Logged as
+  `AUTO VOLUME: waiting - ...` and recorded in the card's waiting reason.
+- The Dashboard preview is refreshed every 60 s for every waiting AUTO pair
+  and stored in `logs/auto-volume-plan.json`; the sent size is always
+  recomputed at open time.
+
+Tests: `auto_volume_test.dart` (allocator caps, priority slots, concurrency,
+minimum-share drop, soft-floor room, fixed reservation).
+
 ## 13. MT5 API integration
 
 `lib/data/mt5/mt5_client.dart` — a thin client for MT5's **native MCP
@@ -1838,6 +1883,19 @@ version from `pubspec.yaml` bundled as a plain asset, rather than via
 not a Windows limitation.
 
 ## 20. Development history and changelog
+
+- **2026-12-01 (v1.6.89+137)** — **Auto volume: priority allocation.** Per the approved update
+  ("prioritize the best pairs, maximize usable volume/pairs, and cap risk"): the old
+  weight-proportional split is replaced by the approved allocator in
+  `auto_volume.dart::allocateAutoVolumes` — best 30-day dollar pairs get the open slots first,
+  at most 5 AUTO trades open/resting at once, the room above the 155-160% soft target is split
+  evenly among the priority prefix that can afford the broker minimum, with an 85% all-auto cap
+  (15% buffer) and a 65% per-pair cap; 150% stays the hard floor. A pair whose share cannot
+  reach `volume_min` is dropped and the share re-split, so the app opens the most pairs the room
+  allows. The engine now also blocks an AUTO open when the allocator says `fits: false` (previously
+  a min-lot order could still slip past the 150% check), logging `AUTO VOLUME: waiting - ...`.
+  Details in PRD 12.1. Tests: `auto_volume_test.dart` (12 tests).
+  No UI, TradingView, Power or TradingPionex code touched.
 
 - **2026-12-01 (v1.6.88+136)** — **1H/1D/1W vote record on Dashboard cards.** Per the user
   asking why the card had no per-timeframe record: the engine now writes a latest-vote snapshot

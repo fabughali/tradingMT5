@@ -1227,13 +1227,15 @@ class EngineService {
 
   double _autoWeightFor(String mt5Symbol) => _autoWeights[mt5Symbol.toUpperCase()] ?? 1.0;
 
-  /// Auto volume for one pair right now (see [autoVolumeFor]). Margin room
-  /// above 150% is shared by weight among every auto pair WAITING to open
-  /// (auto-managed, not paused/retired/Last, nothing open or resting on its
-  /// symbol, plus this pair), after setting aside room for waiting fixed and
-  /// ignited pairs that could really open. Null if the account can't be
-  /// read - the caller then falls back to the card volume and the 150%
-  /// floor check decides.
+  /// Auto volume for one pair right now (see [allocateAutoVolumes]). The
+  /// margin room above the 155% soft floor (150% stays the hard floor) is
+  /// allocated by PRIORITY: the best 30-day dollar pairs get the open slots
+  /// first, up to [autoMaxConcurrent] AUTO trades open/resting at once, and
+  /// the room is split evenly between the pairs that can afford the broker
+  /// minimum - 85% of the room at most, 65% to any one pair, 15% kept as the
+  /// buffer. Fixed pairs that could really open still get their margin set
+  /// aside first. Null if the account can't be read - the caller then falls
+  /// back to the card volume and the 150% floor check decides.
   Future<AutoVolume?> _autoVolumeFor(
     AutoCategory category,
     SymbolMapping mapping,
@@ -1264,26 +1266,73 @@ class EngineService {
         busy.add('${o['symbol']}'.toUpperCase());
       }
       final rate = autoMarginRate(margin: margin, exposureNotional: exposure);
-      final room = equity / (RiskGate.marginGateThresholdPct / 100) - margin - resting * rate;
+      final room = autoRoom(
+        equity: equity,
+        margin: margin,
+        exposureNotional: exposure,
+        restingNotional: resting,
+        reservedMargin: 0,
+      );
 
       final watched = {
         for (final w in await mt5.getWatchedSymbols()) '${w['symbol']}'.toUpperCase(): w,
       };
       final autoManaged = autoManagedByCategory[category];
       final prefix = category.wireValue;
-      var totalWeight = _autoWeightFor(mapping.mt5Symbol);
+      final selfKey = mapping.mt5Symbol.toUpperCase();
+      final bySymbol = <String, SymbolMapping>{
+        for (final m in _loadSymbolsFresh()) m.mt5Symbol.toUpperCase(): m,
+      };
+
+      // Max concurrent AUTO trades: open/resting AUTO pairs (not ignited)
+      // already hold a slot. Fixed pairs do not count - their margin is
+      // reserved separately below.
+      var occupied = 0;
+      for (final sym in busy) {
+        final m = bySymbol[sym];
+        if (m == null || autoManaged == null) continue;
+        if (!autoManaged.isAutoManaged(m.tradingViewSymbol)) continue;
+        final key = '$prefix|${m.tradingViewSymbol}';
+        if (tradeVolumes.isAuto(key) && !ignitedPairs.isIgnited(m.tradingViewSymbol)) {
+          occupied++;
+        }
+      }
+      final freeSlots = autoMaxConcurrent - occupied;
+
+      final candidates = <AutoCandidate>[
+        AutoCandidate(
+          key: selfKey,
+          priority: _autoHistory[selfKey]?.pnl ?? 0,
+          weight: _autoWeightFor(selfKey),
+          perLot: rate * contractSize * price,
+          volumeMin: volumeMin,
+          volumeMax: volumeMax,
+          volumeStep: volumeStep,
+        ),
+      ];
       final fixedNeeds = <FixedNeed>[];
-      final waitingAuto = <String>[mapping.mt5Symbol.toUpperCase()];
-      for (final m in _loadSymbolsFresh()) {
-        final sym = m.mt5Symbol.toUpperCase();
+      for (final entry in bySymbol.entries) {
+        final sym = entry.key;
+        final m = entry.value;
         final tv = m.tradingViewSymbol;
-        if (sym == mapping.mt5Symbol.toUpperCase() || busy.contains(sym)) continue;
+        if (sym == selfKey || busy.contains(sym)) continue;
         if (autoManaged == null || !autoManaged.isAutoManaged(tv)) continue;
         if (retired.isRetiredBase(tv) || paused.isPaused(tv) || lastTag.isLastTagged(tv)) continue;
         final key = '$prefix|$tv';
         if (tradeVolumes.isAuto(key) && !ignitedPairs.isIgnited(tv)) {
-          totalWeight += _autoWeightFor(sym);
-          waitingAuto.add(sym);
+          final w = watched[sym];
+          final bid = n(w?['bid']);
+          if (w == null || bid <= 0) continue;
+          final cs = n(w['contract_size']) > 0 ? n(w['contract_size']) : 1.0;
+          candidates.add(AutoCandidate(
+            key: sym,
+            priority: _autoHistory[sym]?.pnl ?? 0,
+            weight: _autoWeightFor(sym),
+            perLot: rate * cs * bid,
+            volumeMin: n(w['volume_min']),
+            volumeMax: n(w['volume_max']),
+            volumeStep: n(w['volume_step']) > 0 ? n(w['volume_step']) : n(w['volume_min']),
+          ));
         } else {
           final w = watched[sym];
           final bid = n(w?['bid']);
@@ -1293,23 +1342,16 @@ class EngineService {
         }
       }
       final reserved = reserveForFixed(room: room, rate: rate, needs: fixedNeeds);
-      final result = autoVolumeFor(
-        equity: equity,
-        margin: margin,
-        exposureNotional: exposure,
-        restingNotional: resting,
-        reservedMargin: reserved,
-        weight: _autoWeightFor(mapping.mt5Symbol),
-        totalWeight: totalWeight,
-        price: price,
-        contractSize: contractSize,
-        volumeMin: volumeMin,
-        volumeMax: volumeMax,
-        volumeStep: volumeStep,
-        floorPct: RiskGate.marginGateThresholdPct,
+      final allocations = allocateAutoVolumes(
+        room: room - reserved,
+        freeSlots: freeSlots,
+        candidates: candidates,
       );
-      final hist = _autoHistory[mapping.mt5Symbol.toUpperCase()];
-      final why = '${result.why}, ${waitingAuto.length} auto pair(s) waiting'
+      final result = allocations[selfKey] ??
+          AutoVolume(volumeMin, 'no auto allocation for this pair', fits: false);
+      final hist = _autoHistory[selfKey];
+      final why = '${result.why}, ${candidates.length} auto pair(s) waiting, '
+          '$occupied open/resting, $freeSlots slot(s) free'
           '${reserved > 0 ? ', \$${reserved.toStringAsFixed(2)} kept for fixed pairs' : ''}'
           ', 30d ${hist == null ? 'no history' : '\$${hist.pnl.toStringAsFixed(2)}/${hist.trades} trades'}';
       tradeVolumes.setAutoPlan(volKey, result.volume, why);
@@ -5002,6 +5044,15 @@ class EngineService {
     );
     if (autoVolume != null) {
       logger.log('$mt5Symbol ($category): AUTO VOLUME $tryVolume - ${autoVolume.why}');
+      // Priority allocator said this pair must wait (no slot, no room above
+      // the 155% soft floor, or its share cannot reach the broker minimum).
+      // The 150% floor below would otherwise let a min-lot order through and
+      // breach the approved caps - so the auto decision itself blocks.
+      if (!autoVolume.fits) {
+        final reason = 'AUTO VOLUME: waiting - ${autoVolume.why}';
+        waitingReasons.record(mapping.tradingViewSymbol, reason);
+        return false;
+      }
     }
     final point = (info['point'] as num?)?.toDouble() ?? 0.0;
     final stopsLevelPoints = (info['trade_stops_level'] as num?)?.toInt() ?? 0;

@@ -1,6 +1,24 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:trading_mt5/data/engine/auto_volume.dart';
 
+AutoCandidate cand(
+  String key, {
+  double priority = 0,
+  double weight = 1,
+  double perLot = 0.7,
+  double min = 1,
+  double max = 0,
+}) =>
+    AutoCandidate(
+      key: key,
+      priority: priority,
+      weight: weight,
+      perLot: perLot,
+      volumeMin: min,
+      volumeMax: max,
+      volumeStep: 1,
+    );
+
 void main() {
   group('autoPairWeights (dollars, 30 days)', () {
     test('top third x2, middle x1, bottom x0.5, losers x0.5, thin history x1', () {
@@ -32,57 +50,108 @@ void main() {
     });
   });
 
-  group('autoVolumeFor', () {
-    // equity 300, margin 100 -> 300%; rate = 100/2000 = 0.05 -> floor 0.07.
-    AutoVolume run({double weight = 1, double total = 1, double reserved = 0, double resting = 0, double max = 0}) =>
-        autoVolumeFor(
-          equity: 300,
-          margin: 100,
-          exposureNotional: 2000,
-          restingNotional: resting,
-          reservedMargin: reserved,
-          weight: weight,
-          totalWeight: total,
-          price: 10,
-          contractSize: 1,
-          volumeMin: 1,
-          volumeMax: max,
-          volumeStep: 1,
-          safety: 1,
-        );
-
-    test('uses all room above 150% when it is the only pair', () {
-      // room = 300/1.5 - 100 = 100 margin $; per lot 0.07*10 = 0.7 -> 142.8 -> 142
-      final r = run();
-      expect(r.fits, isTrue);
-      expect(r.volume, 142);
-      // Margin level after: 300 / (100 + 142*0.7) = 150.3% -> above the floor.
-      expect(300 / (100 + 142 * 0.7) * 100, greaterThan(150));
+  group('allocateAutoVolumes (2026-12-01 priority allocator)', () {
+    test('one pair gets at most 65% of the 85% pool', () {
+      // room 100 -> pool 85 -> per-pair cap 65% = 55.25 -> 55.25/0.7 = 78.9 -> 78
+      final r = allocateAutoVolumes(room: 100, freeSlots: 5, candidates: [cand('A')]);
+      expect(r['A']!.fits, isTrue);
+      expect(r['A']!.volume, 78);
+      // Post margin: 100 + 78*0.7 = 154.6 -> 300/154.6 = 194% > the 150% floor.
+      expect(300 / (100 + 78 * 0.7) * 100, greaterThan(150));
     });
 
-    test('shares room by weight among waiting auto pairs', () {
-      expect(run(weight: 2, total: 4).volume, 71); // half the room
-      expect(run(weight: 0.5, total: 4).volume, 17);
+    test('pairs share the pool equally', () {
+      // pool 85, 2 pairs -> 42.5 each -> 42.5/0.7 = 60.7 -> 60
+      final r = allocateAutoVolumes(room: 100, freeSlots: 5, candidates: [cand('A'), cand('B')]);
+      expect(r['A']!.volume, 60);
+      expect(r['B']!.volume, 60);
     });
 
-    test('room reserved for fixed pairs and resting orders is not used', () {
-      expect(run(reserved: 50).volume, 71);
-      expect(run(resting: 1000).volume, 42); // 100 - 70 = 30 -> 42.8
+    test('best 30-day pairs get the 5 slots, the rest wait', () {
+      final r = allocateAutoVolumes(room: 100, freeSlots: 5, candidates: [
+        cand('A', priority: 10),
+        cand('B', priority: 9),
+        cand('C', priority: 8),
+        cand('D', priority: 7),
+        cand('E', priority: 6),
+        cand('F', priority: -5),
+      ]);
+      for (final k in ['A', 'B', 'C', 'D', 'E']) {
+        expect(r[k]!.fits, isTrue, reason: k);
+        expect(r[k]!.volume, 24); // pool 85 / 5 = 17 -> 24.2 -> 24
+      }
+      expect(r['F']!.fits, isFalse);
+      expect(r['F']!.volume, 1);
+    });
+
+    test('no slot free -> everything waits (max 5 concurrent)', () {
+      final r = allocateAutoVolumes(room: 100, freeSlots: 0, candidates: [cand('A'), cand('B')]);
+      expect(r['A']!.fits, isFalse);
+      expect(r['B']!.fits, isFalse);
+      expect(r['A']!.why, contains('5 auto trades'));
+    });
+
+    test('a pair whose share is below the broker minimum is dropped and the rest re-split', () {
+      // pool 85, 3 pairs -> 28.3 share; C needs 45*0.7 = $31.5 -> 45 lots.
+      final r = allocateAutoVolumes(room: 100, freeSlots: 5, candidates: [
+        cand('A', priority: 3),
+        cand('B', priority: 2),
+        cand('C', priority: 1, perLot: 0.7, min: 45),
+      ]);
+      // k=3 fails (C's share 28.3 < 45); k=2 -> share 42.5 -> 60 lots each.
+      expect(r['A']!.volume, 60);
+      expect(r['B']!.volume, 60);
+      expect(r['C']!.fits, isFalse);
+      expect(r['C']!.volume, 45);
+    });
+
+    test('priority decides who is dropped when the room covers fewer pairs', () {
+      // Top pair needs 70 lots: at k=2 the share ($42.5 -> 60.7 lots) is too
+      // small, at k=1 ($55.25 -> 78.9 lots) it fits. The lower pair is left
+      // out rather than replacing the best pair.
+      final r = allocateAutoVolumes(room: 100, freeSlots: 5, candidates: [
+        cand('A', priority: 5, min: 70),
+        cand('B', priority: 1, min: 70),
+      ]);
+      expect(r['A']!.fits, isTrue);
+      expect(r['A']!.volume, 78);
+      expect(r['B']!.fits, isFalse);
     });
 
     test('capped at volume_max', () {
-      expect(run(max: 20).volume, 20);
+      final r = allocateAutoVolumes(room: 100, freeSlots: 5, candidates: [cand('A', max: 20)]);
+      expect(r['A']!.volume, 20);
     });
 
-    test('no room or below the minimum -> volumeMin and fits=false', () {
-      final none = autoVolumeFor(
-        equity: 140, margin: 100, exposureNotional: 2000, restingNotional: 0, reservedMargin: 0,
-        weight: 1, totalWeight: 1, price: 10, contractSize: 1, volumeMin: 1, volumeMax: 0, volumeStep: 1,
-      );
-      expect(none.fits, isFalse);
-      expect(none.volume, 1);
-      expect(run(weight: 0.001, total: 1).fits, isFalse);
+    test('no room above the soft floor -> volumeMin and fits=false', () {
+      final r = allocateAutoVolumes(room: 0, freeSlots: 5, candidates: [cand('A')]);
+      expect(r['A']!.fits, isFalse);
+      expect(r['A']!.volume, 1);
+      expect(r['A']!.why, contains('soft floor'));
     });
+  });
+
+  test('autoRoom sizes from the 155% soft floor, not the 150% hard floor', () {
+    // equity 300, margin 100 (300% margin level): room above 155% = 300/1.55 - 100.
+    final soft = autoRoom(
+      equity: 300,
+      margin: 100,
+      exposureNotional: 2000,
+      restingNotional: 0,
+      reservedMargin: 0,
+      safety: 1,
+    );
+    expect(soft, closeTo(300 / 1.55 - 100, 1e-9));
+    final hard = autoRoom(
+      equity: 300,
+      margin: 100,
+      exposureNotional: 2000,
+      restingNotional: 0,
+      reservedMargin: 0,
+      softFloorPct: 150,
+      safety: 1,
+    );
+    expect(soft, lessThan(hard));
   });
 
   test('reserveForFixed keeps room only for fixed pairs that fit, smallest first', () {
