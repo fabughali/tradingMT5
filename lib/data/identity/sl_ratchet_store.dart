@@ -30,9 +30,30 @@ class SlRatchetStore {
     return (entry?['threshold'] as num?)?.toInt();
   }
 
+  /// Per-ticket SLL (stop-loss-lock ratchet) switch. Every running trade -
+  /// automatic app-opened or manual - is ON by default; only an explicit
+  /// `false` stored for this ticket turns it off, and that override affects
+  /// that one trade alone. Persisted in the same per-ticket entry as
+  /// [threshold]; [recordLock] preserves it and [forget]/[pruneClosed] drop
+  /// it with a closed ticket.
+  bool? sllEnabled(int ticket) {
+    final entry = _readRaw()['$ticket'] as Map<String, dynamic>?;
+    final v = entry?['sll_enabled'];
+    return v is bool ? v : null;
+  }
+
+  void setSllEnabled(int ticket, bool enabled) {
+    final map = Map<String, dynamic>.from(_readRaw());
+    final existing = Map<String, dynamic>.from((map['$ticket'] as Map<String, dynamic>?) ?? const {});
+    map['$ticket'] = {...existing, 'sll_enabled': enabled};
+    _write(map);
+  }
+
   void recordLock(int ticket, int threshold) {
     final map = Map<String, dynamic>.from(_readRaw());
+    final existing = Map<String, dynamic>.from((map['$ticket'] as Map<String, dynamic>?) ?? const {});
     map['$ticket'] = {
+      ...existing,
       'threshold': threshold,
       'locked_at': DateTime.now().toUtc().toIso8601String(),
     };

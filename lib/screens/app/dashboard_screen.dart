@@ -151,6 +151,10 @@ class DashboardScreen extends ConsumerWidget {
                 ref.read(controlRepositoryProvider).setAutoVolume(tvSymbol, on);
                 ref.invalidate(autoTradesProvider);
               },
+              onToggleSll: (ticket, on) {
+                ref.read(controlRepositoryProvider).setSll(ticket, on);
+                ref.invalidate(autoTradesProvider);
+              },
               onAddCopy: (tvSymbol) {
                 ref.read(controlRepositoryProvider).requestAddCopy(tvSymbol);
                 ref.invalidate(autoTradesProvider);

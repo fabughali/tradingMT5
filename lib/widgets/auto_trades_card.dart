@@ -30,6 +30,7 @@ class AutoTradesCard extends StatefulWidget {
     required this.onTerminate,
     required this.onChangeVolume,
     this.onToggleAutoVolume,
+    this.onToggleSll,
     this.onSetTrigger,
     required this.onAddCopy,
     required this.onIgnite,
@@ -61,6 +62,9 @@ class AutoTradesCard extends StatefulWidget {
   /// tvSymbol, Auto volume on/off (v1.6.65, per the user: "a toggle button
   /// or a checkbox next to volume (auto)").
   final void Function(String, bool)? onToggleAutoVolume;
+
+  /// Per-ticket SLL on/off for manual + automatic running trades.
+  final void Function(int, bool)? onToggleSll;
 
   /// (key, side tp|sl, trigger or null to clear, label) - user TP/SL
   /// trigger, v1.6.67.
@@ -514,6 +518,48 @@ class _AutoTradesCardState extends State<AutoTradesCard> {
       ],
     ),
   );
+
+  /// SLL on/off for this running trade (default ON). An OFF here affects
+  /// this ticket only, never any other card. Copies keep their own fixed SL,
+  /// so they show a read-only note instead of a switch.
+  Widget _sllCheckbox(AutoTradeRow row) {
+    if (row.isCopy) {
+      return Tooltip(
+        message: 'Copy trades keep their own fixed SL (SLL is not used)',
+        child: const Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.lock_outline, size: 16, color: Colors.grey),
+            SizedBox(width: 4),
+            Text('SLL n/a', style: TextStyle(fontSize: 11)),
+          ],
+        ),
+      );
+    }
+    return Tooltip(
+      message: row.sllEnabled
+          ? 'SLL ON - locks profit and closes this trade if profit falls back'
+          : 'SLL OFF for this trade only - turn on to lock profit',
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 28,
+            height: 28,
+            child: Checkbox(
+              value: row.sllEnabled,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              visualDensity: VisualDensity.compact,
+              onChanged: (widget.onToggleSll == null || row.ticket == null)
+                  ? null
+                  : (on) => widget.onToggleSll!(row.ticket!, on ?? false),
+            ),
+          ),
+          const Text('SLL', style: TextStyle(fontSize: 11)),
+        ],
+      ),
+    );
+  }
 
   /// TP then SL with who-set-it icons - see [TpSlReadout].
   static Widget _slTpReadout(AutoTradeRow row, ColorScheme scheme, {bool defaults = true}) => TpSlReadout(
@@ -997,6 +1043,8 @@ class _AutoTradesCardState extends State<AutoTradesCard> {
                         ),
                         scheme,
                       ),
+                      const SizedBox(height: 6),
+                      _sllCheckbox(row),
                       const SizedBox(height: 8),
                       _kv('Volume', _volumeReadout(row, scheme), scheme),
                     ],

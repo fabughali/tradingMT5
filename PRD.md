@@ -1052,6 +1052,23 @@ supplies the live account, history and symbol specs.
 Tests: `auto_volume_test.dart` (allocator caps, priority slots, concurrency,
 minimum-share drop, soft-floor room, fixed reservation).
 
+### 12.2 Per-trade SLL toggle (2026-12-05, v1.6.90)
+
+Every running card - automatic or manual - has an **SLL** checkbox in its
+SLL lock column. The default is **ON**: the engine's 30 s sweep applies the
+dollar ratchet to every open non-copy position unless that ticket has an
+explicit `sll_enabled=false` in `sl-ratchet-state.json`. A toggle therefore
+affects only the one trade it was clicked on; it is never global.
+Manually-opened positions on configured symbols are listed in the Dashboard
+table so they can be toggled too. Copy trades keep their fixed SL and show
+`SLL n/a` (no switch). Before +$5 nothing closes; after a rung locks, a
+fall back to the locked level closes that trade. The broker 60/40 SL/TP and
+stop-out remain the backstop, and the sweep only runs while Power/engine is
+on.
+
+Tests: `sl_ratchet_store_test.dart` (default ON, per-ticket OFF isolation,
+persistence across reopen, lock keeps the switch).
+
 ## 13. MT5 API integration
 
 `lib/data/mt5/mt5_client.dart` — a thin client for MT5's **native MCP
@@ -1883,6 +1900,17 @@ version from `pubspec.yaml` bundled as a plain asset, rather than via
 not a Windows limitation.
 
 ## 20. Development history and changelog
+
+- **2026-12-05 (v1.6.90+138)** — **Per-trade SLL toggle on auto and manual cards.** Per the
+  user ("all auto cards/trades and manual cards/trades has toggle for sll ... default on ... once
+  user deactivate this sll then it is applied only on the card where it is off"): every running
+  card now has an SLL checkbox. SLL is ON by default for both automatic app-opened and manual MT5
+  trades; unticking it stores `sll_enabled=false` for that ticket only (`SlRatchetStore`), so the
+  choice affects that one trade and never any other card. Manual positions on configured symbols
+  are now listed in the auto table so they get the same toggle. Copies keep their own fixed SL
+  (shown as "SLL n/a"). The engine's 30 s sweep checks every non-copy open position and skips only
+  tickets with an explicit OFF. Details in PRD 12.2. Tests: `sl_ratchet_store_test.dart`.
+  No Power, TradingView or TradingPionex code touched.
 
 - **2026-12-01 (v1.6.89+137)** — **Auto volume: priority allocation.** Per the approved update
   ("prioritize the best pairs, maximize usable volume/pairs, and cap risk"): the old

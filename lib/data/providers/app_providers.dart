@@ -417,6 +417,18 @@ final autoTradesProvider = StreamProvider.autoDispose<List<AutoTradeRow>>((
         })())
           if (int.tryParse(e.toString()) != null) int.parse(e.toString()),
       };
+      // App-opened vs manual per-ticket split for SLL defaults (manual OFF
+      // unless explicitly enabled) - same OpenPositionStore file as engine.
+      final appOpenedTickets = <int>{
+        for (final e in (() {
+          try {
+            return storage.readJsonArrayStrict(storage.openPositionsFile);
+          } catch (_) {
+            return const <dynamic>[];
+          }
+        })())
+          if (int.tryParse(e.toString()) != null) int.parse(e.toString()),
+      };
       final tradeVolumes = TradeVolumeStore(storage);
       final userTriggerStore = UserTriggerStore(storage);
       // One bulk call covers every symbol's volume_min/step/max (2026-10-03)
@@ -444,11 +456,12 @@ final autoTradesProvider = StreamProvider.autoDispose<List<AutoTradeRow>>((
           .cast<Map<String, dynamic>>();
       // One symbol can now map to MULTIPLE running positions - the
       // Multiplier column's copy trades (2026-10-15, per the user: "it
-      // shows how many trade copies has been made") - so this groups
-      // every matching position per symbol instead of collapsing to one.
+      // shows how many trade copies has been made") - one row per position,
+      // all carrying the SAME [copyCount]. App-opened (comment==tag) AND
+      // manual MT5 positions are both included so every running trade has
+      // a per-ticket SLL toggle; app-opened detection uses OpenPositionStore.
       final positionsByMt5Symbol = <String, List<Map<String, dynamic>>>{};
       for (final p in positions) {
-        if (p['comment'] != tag) continue;
         final key = (p['symbol'] as String).toUpperCase();
         (positionsByMt5Symbol[key] ??= []).add(p);
       }
@@ -462,20 +475,19 @@ final autoTradesProvider = StreamProvider.autoDispose<List<AutoTradeRow>>((
       for (final mapping in config.symbols) {
         final tvSymbol = mapping.tradingViewSymbol.toUpperCase();
         if (!seenTvSymbols.add(tvSymbol)) continue;
-        // 2026-09-30, per the user: "table only show auto managed pairs" -
-        // supersedes the earlier "show the full universe, a manually
-        // toggled-off pair stays visible" design. A pair is shown only
-        // when it's BOTH in auto-managed-bases.json AND not retired (a
-        // retired pair stays listed in auto-managed-bases.json itself -
-        // _finalizeLastTagOnClose never removes it from there - so both
-        // checks are needed).
+        // 2026-09-30 base rule still applies for AUTO pairs, but 2026-12-05
+        // also lists a manually-opened trade on a configured symbol so it has
+        // a per-ticket SLL toggle. Not shown for an idle non-auto symbol.
         final isAutoManaged = autoBases.contains(tvSymbol);
-        if (!isAutoManaged || retiredBases.contains(tvSymbol)) continue;
         final mt5Symbol = mapping.mt5Symbol;
-        final isLastTagged = lastTaggedBases.contains(tvSymbol);
-        final isPaused = pausedBases.contains(tvSymbol);
         final symbolPositions = positionsByMt5Symbol[mt5Symbol.toUpperCase()] ?? const [];
         final order = orderByMt5Symbol[mt5Symbol.toUpperCase()];
+        final hasManualTrade = symbolPositions.any((p) => p['comment'] != tag &&
+            !appOpenedTickets.contains(int.tryParse('${p['position_id']}') ?? -1));
+        if (retiredBases.contains(tvSymbol)) continue;
+        if (!isAutoManaged && !hasManualTrade && order == null) continue;
+        final isLastTagged = lastTaggedBases.contains(tvSymbol);
+        final isPaused = pausedBases.contains(tvSymbol);
         // Trade-size override (2026-10-03, per the user). `watched` carries
         // this symbol's broker-reported volume bounds/step; falls back to
         // conservative defaults on the (expected-never) case a configured
@@ -546,10 +558,12 @@ final autoTradesProvider = StreamProvider.autoDispose<List<AutoTradeRow>>((
                         ? entrySignalsRaw['$originalTicketForGroup'] as Map<String, dynamic>?
                         : null) ??
                     (ticket != null ? entrySignalsRaw['$ticket'] as Map<String, dynamic>? : null);
-          final slRatchetThreshold = ticket != null
-              ? ((slRatchetRaw['$ticket'] as Map<String, dynamic>?)?['threshold'] as num?)
-                    ?.toInt()
-              : null;
+          final slRatchetEntry = ticket != null ? (slRatchetRaw['$ticket'] as Map<String, dynamic>?) : null;
+          final slRatchetThreshold = (slRatchetEntry?['threshold'] as num?)?.toInt();
+          // Per-ticket SLL: ON for every running trade by default; only an
+          // explicit off stored for THIS ticket turns it off.
+          final sllEnabled = slRatchetEntry?['sll_enabled'] != false;
+          final appOpened = ticket != null && appOpenedTickets.contains(ticket);
           // "Close A"/"Close B" (2026-09-30, per the user) - only
           // meaningful when the currently-pending candidate (if any)
           // actually disagrees with this row's running direction, i.e. it
@@ -673,6 +687,8 @@ final autoTradesProvider = StreamProvider.autoDispose<List<AutoTradeRow>>((
               profit: positionProfit,
               pnlPercent: pnlPercentForRow,
               slRatchetThreshold: slRatchetThreshold,
+              sllEnabled: sllEnabled,
+              isManual: !appOpened,
               ticket: ticket,
               userTriggers: ticket == null ? const UserTriggers() : userTriggerStore.get(ticketTriggerKey(ticket)),
               openedAt: DateTime.tryParse(

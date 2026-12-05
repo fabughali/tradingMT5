@@ -871,19 +871,19 @@ class EngineService {
   /// keep-it-simple reasoning as everything else in this engine, not
   /// because it has to be.
   ///
-  /// Scope: every OPEN position whose MT5 symbol maps to a currently
-  /// auto-managed, non-retired, non-paused base - mirrors exactly what
-  /// [_runCycle]'s own main loop already skips, so a paused pair's running
-  /// trade is left completely untouched by this too, consistent with
-  /// "paused means no action at all." A manually-opened MT5 position on a
-  /// symbol this app doesn't manage is never touched.
+  /// Scope (2026-12-05, per the user): EVERY running trade - automatic
+  /// app-opened OR manual - has SLL ON by default, controlled by its own
+  /// per-ticket switch in [SlRatchetStore]. Turning SLL off on one card
+  /// stores `sll_enabled=false` for THAT ticket only, so it affects that
+  /// trade alone and never any other card in the app. Copies stay excluded
+  /// (they keep their own fixed SL). A manually-opened trade on a symbol
+  /// with no mapping still gets checked, using the MT5 symbol for tracking.
   Future<int> _applySlRatchet() async {
     var checked = 0;
     final symbols = _loadSymbolsFresh();
     final tvByMt5Symbol = {
       for (final m in symbols) m.mt5Symbol.toUpperCase(): m.tradingViewSymbol,
     };
-    final autoManaged = autoManagedByCategory[AutoCategory.oneHour]!;
 
     final positionsResult = await mt5.getOpenPositions();
     final positions = ((positionsResult['positions'] as List?) ?? const [])
@@ -917,16 +917,13 @@ class EngineService {
       if (ticket == null || mt5Symbol == null) continue;
 
       final tvSymbol = tvByMt5Symbol[mt5Symbol.toUpperCase()];
-      if (tvSymbol == null) continue;
-      if (!autoManaged.isAutoManaged(tvSymbol)) continue;
-      if (retired.isRetiredBase(tvSymbol)) continue;
-      if (paused.isPaused(tvSymbol)) continue;
-      // 2026-10-16, per the user: "engine does not require to check any
-      // copy trade" - this ratchet progression (+5%/+10%/...) is about
-      // the PARENT's own profit-lock journey; applying it to a copy as
-      // well would tighten/override a copy's own deliberately fixed -$1
-      // SL for no reason, since a copy is never meant to ratchet at all.
+      // 2026-12-05 per-ticket SLL switch. Every running trade - automatic
+      // app-opened or manual - has SLL ON by default. Only an explicit off
+      // stored for THIS ticket disables it, so the toggle affects that one
+      // card and nothing else. Copies keep their own fixed SL.
       if (copyPositions.isCopy(ticket)) continue;
+      if (slRatchet.sllEnabled(ticket) == false) continue;
+      final effectiveTvSymbol = tvSymbol ?? mt5Symbol;
 
       final profit = (position['profit'] as num?)?.toDouble();
       final priceOpen = (position['price_open'] as num?)?.toDouble();
@@ -974,7 +971,7 @@ class EngineService {
           try {
             await _closePosition(
               AutoCategory.oneHour,
-              tvSymbol,
+              effectiveTvSymbol,
               mt5Symbol,
               position,
               stopReason: 'sll_ratchet',
@@ -982,13 +979,13 @@ class EngineService {
                   'live P&L \$${profit.toStringAsFixed(2)}.',
             );
             logger.log(
-              'SLL: $tvSymbol ($mt5Symbol) closed at its locked +\$${lockDollars.toStringAsFixed(0)} '
+              'SLL: $effectiveTvSymbol ($mt5Symbol) closed at its locked +\$${lockDollars.toStringAsFixed(0)} '
               '(rung +\$$existingThreshold; P&L \$${profit.toStringAsFixed(2)}).',
               level: 'INFO',
             );
           } catch (e) {
             logger.log(
-              'SLL: failed to close $tvSymbol ($mt5Symbol) at its locked rung: $e',
+              'SLL: failed to close $effectiveTvSymbol ($mt5Symbol) at its locked rung: $e',
               level: 'ERROR',
             );
           }
@@ -1002,7 +999,7 @@ class EngineService {
 
       slRatchet.recordLock(ticket, newThreshold);
       logger.log(
-        'SLL: $tvSymbol ($mt5Symbol) profit reached +\$$newThreshold - locking in '
+        'SLL: $effectiveTvSymbol ($mt5Symbol) profit reached +\$$newThreshold - locking in '
         '+\$${slRatioForThreshold(newThreshold).toStringAsFixed(0)} (real TP/SL left untouched).',
         level: 'INFO',
       );

@@ -35,6 +35,8 @@ class AutoTradeRow {
     this.profit,
     this.pnlPercent,
     this.slRatchetThreshold,
+    this.sllEnabled = true,
+    this.isManual = false,
     this.ticket,
     this.openedAt,
     this.startTag,
@@ -125,6 +127,15 @@ class AutoTradeRow {
   /// [ticket] - see `EngineService._applySlRatchet`/§10.1 for how this gets
   /// set in the first place. Only ever set for [AutoTradeStatus.running].
   final int? slRatchetThreshold;
+
+  /// Per-ticket SLL (stop-loss-lock ratchet) state for this running trade.
+  /// ON by default for every auto and manual trade; an explicit OFF affects
+  /// only this [ticket]. Persisted per [ticket].
+  final bool sllEnabled;
+
+  /// True for a running position the app did not open itself (manual MT5
+  /// trade), shown so the SLL toggle can still be used. Manual + auto cards.
+  final bool isManual;
 
   /// The position or order ticket, whichever applies.
   final int? ticket;

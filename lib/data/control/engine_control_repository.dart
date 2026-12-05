@@ -16,6 +16,7 @@ import '../identity/backtest_request_store.dart';
 import '../identity/backtest_result_store.dart';
 import '../identity/favorite_pair_store.dart';
 import '../identity/ignited_pair_store.dart';
+import '../identity/sl_ratchet_store.dart';
 import '../models/backtest_row.dart';
 import '../identity/terminate_request_store.dart';
 import '../identity/trade_volume_store.dart';
@@ -57,6 +58,7 @@ class EngineControlRepository {
       _paused = PausedPairStore(_storage),
       _ignited = IgnitedPairStore(_storage),
       _favorites = FavoritePairStore(_storage),
+      _slRatchet = SlRatchetStore(_storage),
       _unpauseRequests = UnpauseCheckRequestStore(_storage),
       _symbolResolve = SymbolResolveStore(_storage),
       _logger = AppLogger(_storage);
@@ -77,6 +79,7 @@ class EngineControlRepository {
   final PausedPairStore _paused;
   final IgnitedPairStore _ignited;
   final FavoritePairStore _favorites;
+  final SlRatchetStore _slRatchet;
   final UnpauseCheckRequestStore _unpauseRequests;
   final SymbolResolveStore _symbolResolve;
 
@@ -407,6 +410,13 @@ class EngineControlRepository {
       '${side == 'tp' ? 'Take-profit' : 'Stop-loss'} trigger for $label '
       '${trigger == null ? 'cleared' : 'set to ${trigger.describe()}'} (Dashboard).',
     );
+  }
+
+  /// Per-ticket SLL (stop-loss-lock ratchet) on/off, manual + automatic.
+  /// Null defaults in engine; explicit user choice persists across restarts.
+  void setSll(int ticket, bool on, {String? label}) {
+    _slRatchet.setSllEnabled(ticket, on);
+    _logUserAction('SLL ${on ? 'ON' : 'OFF'} for ticket $ticket${label == null ? '' : ' ($label)'} (Dashboard).');
   }
 
   /// Auto volume on/off for [tvSymbol]'s next open (v1.6.65, per the user).
